@@ -132,12 +132,13 @@ class SCKBackend:
 class MSSBackend:
     name = "mss"
 
-    def __init__(self) -> None:
+    def __init__(self, *, hide_password_managers: bool = True) -> None:
         import mss
 
         # mss objects are thread-affine on Windows (capture runs on the
         # Capturer thread), so create one per grab instead of sharing it.
         self._mss = mss.MSS
+        self._hide_password_managers = hide_password_managers
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
         region = {
@@ -146,14 +147,24 @@ class MSSBackend:
             "width": int(display.width_pt),
             "height": int(display.height_pt),
         }
+        hide_rects: list[tuple[float, float, float, float]] = []
+        linux_x11 = sys.platform.startswith("linux") and self._hide_password_managers
+        if linux_x11:
+            from .displays_linux import blackout_rects, x11_password_manager_rects
+
+            hide_rects.extend(x11_password_manager_rects())
         with self._mss() as sct:
             shot = sct.grab(region)
+        if linux_x11:
+            hide_rects.extend(x11_password_manager_rects())
         # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
         # and still give us an independent RGB image.
         pixels = getattr(shot, "raw", None)
         if pixels is None:
             pixels = shot.bgra
         img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
+        if hide_rects:
+            img = blackout_rects(img, display, hide_rects)
         return downscale(img, max_edge)
 
 
@@ -164,6 +175,16 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
             raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")
         if prefer in ("sck", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
+        if prefer == "auto":
+            prefer = "mss"
+    elif sys.platform.startswith("linux"):
+        if exclude_bundle_ids:
+            raise CaptureError(
+                "--exclude-app requires macOS. On Linux X11, password managers are blacked out automatically; "
+                "use freefall-linux --private NAME for single-app isolation."
+            )
+        if prefer in ("sck", "screencapturekit"):
+            raise CaptureError("sck is macOS-only; use --capture-backend mss on Linux (or freefall-linux for Wayland)")
         if prefer == "auto":
             prefer = "mss"
     if prefer in ("auto", "sck", "screencapturekit"):

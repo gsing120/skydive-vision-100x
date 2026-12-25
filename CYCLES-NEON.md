@@ -77,3 +77,46 @@ Build a zero-new-dependency, pure-Python **Noise-Immune Voice Endpointing, Two-S
 5. **Tests, Benchmarks & Verification Receipts**:
    - Add `tests/test_voice_endpointing.py` covering acoustic features, cough/click/fan/fricative/all-14-speech-WAV replay safety, two-speed `EarlyTranscriber`, `VoicePipeline` stop bypass + speculative stop + `early_stats`, `Session` PTT early-stop preemption (stop-only vs `"stop... the timer"` vs idle vs non-stop), and config validation.
    - Run targeted + regression pytest suites, `scripts/bench_speed.py --replay` (with and without `--no-transient-filter`), `scripts/bench_speed.py` (`--stt-early auto` vs `--stt-early on`), `ruff check`, `ruff format --check`, static CI gates (`pins`, `conflicts`, `workflows`, `leaks` on changed files), `ci-swift-lint`, `mypy`, and `gitleaks`; record exact results, commit SHAs, decisions, and honest gaps in `receipts/cycle2.md`.
+
+---
+
+## Cycle 3 — First-Class Linux Platform Reach, X11 Privacy Blackout, Closed-Loop Visual Recovery & Zero-Model Action/Grounding Expansion
+
+### (a) What was missing in the prompt/plan so far
+1. **Python CLI, capture, display enumeration, and diagnostics were non-functional on Linux**:
+   - `src/freefall/capture/displays.py` raised `CaptureError("display enumeration is macOS (Quartz) and Windows (Win32) only; there is none on linux")` for both `list_displays()` and `cursor_position()`, breaking `make demo` (`freefall run --provider fake:demo`), `freefall bench capture`, and local `freefall mcp` on Linux despite `mss` already being a pinned dependency.
+   - `src/freefall/capture/backends.py` attempted `SCKBackend` (`ScreenCaptureKit`) first on Linux, offered no Linux-specific `--exclude-app` / `sck` guidance, and `MSSBackend` captured raw root screenshots without blacking out open password-manager windows (unlike `clients/linux/src/x11.rs` + `clients/core/src/privacy.rs`).
+   - `src/freefall/cli.py` ran `_perm_checks_macos()` (`Quartz`/`AVFoundation`) and `/usr/bin/defaults` (`app_selection()`) on Linux, printed macOS `"pt"` units and `Freefall.app` setup instructions in `freefall doctor`, and crashed inside `QuartzBackend` if `--live` was requested on Linux instead of failing closed with explicit guidance toward `freefall-linux`.
+2. **No closed-loop auto-inspect recovery when pixel actions produce no screen change**:
+   - In `src/freefall/brain/loop.py`, Cycle 1's `_settle()` detected when a `click` or `double` caused no non-ambient screen change (`no_change`), but the next turn still received the same downscaled full-screen frame (`1280 px` wide), causing repeat misses on small/low-contrast UI targets until the repeat guard aborted the task.
+3. **Cross-platform AX role blind spot in `LiveAgent` `Resolver` & narrow instant-command coverage**:
+   - `src/freefall/live/resolve.py` matched only macOS `AX*` role names (`AXButton`, `AXTextField`, ...) and penalized normalized lowercase roles (`button`, `field`, `combobox`, `password`, `link`, `checkbox`, `radio`, `tab`, `menuitem`, `text`, `row`, `cell`, `disclosure`) emitted by Linux (`atspi.rs`) and Windows (`uia.rs`) clients.
+   - `src/freefall/instant.py` lacked zero-model shortcuts for everyday clipboard/selection/redo/horizontal-scroll/top-bottom navigation (`copy`, `paste`, `cut`, `select all`, `redo`, `scroll left/right`, `scroll to top/bottom`), forcing unnecessary VLM round-trips (`1.2–4.5 s` latency + token spend).
+
+### (b) Why it was not built yet
+- Stage 0 established selection/fork metadata and documented the Linux CLI failure honestly as a baseline gap (`SELECTION.md`, `receipts/stage0.md`).
+- Cycle 1 built the pure-Pillow perceptual verification engine, MCP single-use `observation_id` bindings, and bounded-hold watchdogs, deferring Linux CLI/capture parity to Cycle 3.
+- Cycle 2 focused on voice endpointing latency (`EnergyVAD` transient filter) and fail-closed early STT stop preemption, again explicitly deferring first-class Linux platform reach and recovery/grounding upgrades to Cycle 3.
+
+### (c) Rewritten 100x Prompt for Cycle 3
+Deliver **first-class Linux CLI & X11 capture/privacy parity, closed-loop visual miss recovery, cross-platform Live AX role resolution, and expanded zero-model instant actions** using zero new dependencies, preserving 100% compatibility with upstream safety/parity fixtures, JSON Schema v1 contracts, and MIT attribution:
+
+1. **Linux Display Enumeration, Cursor Query & X11 Password-Manager Blackout (`src/freefall/capture/displays_linux.py`, `src/freefall/capture/displays.py`, `src/freefall/capture/backends.py`, `src/freefall/act/backend.py`)**:
+   - Add `displays_linux.py` using already-pinned `mss` + pure-Python `ctypes` `libX11` (and `/proc/<pid>/comm` / `WM_CLASS` / `WM_NAME` + `_NET_CLIENT_LIST_STACKING` occlusion):
+     - Display server detection (`x11`, `wayland`, `none`) matching `clients/linux/src/display.rs`.
+     - Real `list_displays()` and `cursor_position()` on Linux X11 (supporting single/multi-monitor origins, primary heuristic, and `Xvfb`!).
+     - Clear, honest `CaptureError` diagnostics naming `linux` when headless (neither `DISPLAY` nor `WAYLAND_DISPLAY` set) or Wayland-only (guiding to `freefall-linux` / ScreenCast portal).
+     - `x11_password_manager_rects()` & `blackout_rects()` mirroring `clients/core/src/privacy.rs` + `clients/linux/src/x11.rs` (`PASSWORD_MANAGER_APPS` + `PASSWORD_MANAGER_TITLES`, hidden/depth occlusion checks), wired into `MSSBackend.grab()` on Linux before and after grab so vaults never leak into frames.
+   - Update `displays.py` and `backends.py` to dispatch cleanly on `sys.platform.startswith("linux")` (and update `tests/test_capture_display_contract.py` unsupported-OS placeholder from `"linux"` to `"freebsd"` while adding comprehensive Linux unit + live `Xvfb` tests).
+   - Update `act/backend.py` so `live_backend()` fails cleanly with a Linux-specific `RuntimeError` pointing to `freefall-linux` rather than crashing with `ModuleNotFoundError: Quartz`.
+2. **First-Class Linux `freefall doctor`, `make demo`, `bench`, & CLI Polish (`src/freefall/cli.py`)**:
+   - Implement `_perm_checks_linux()` for `freefall doctor`: Display server (`X11` / `Wayland` / `none`), Screen capture (`mss` / `libpipewire-0.3.so.0`), Accessibility (`AT-SPI` bus/launcher), Live input (explicit honest boundary pointing to `freefall-linux --mode background`), and Microphone (`sounddevice` with `_MIC_QUERY_TIMEOUT_S`).
+   - Fix `cmd_doctor()`, `_model_fixes()`, `_run_async()`, and `build_parser()` so Linux reports `"px"` units, avoids macOS `app_selection()` / `Freefall.app` prompts, and provides accurate Linux setup steps — making `make demo` (`freefall run --provider fake:demo --decider local --text "show me a dry run"`), `freefall doctor`, and `freefall bench capture` work end-to-end under X11 / `Xvfb`!
+3. **Closed-Loop Auto-Inspect Recovery on Failed Clicks (`src/freefall/brain/loop.py`)**:
+   - When non-dry-run `_settle()` finds `no_change` after a pixel `click` or `double` (`x`, `y`), automatically crop & upscale a bounded high-detail neighborhood around `(x, y)` from the newest frame into `self.extra_images` (once per coordinate cluster via `_auto_zoomed_pts`, skipping safely on synthetic non-JPEG test bytes) so the next planner turn immediately inspects the missed control without burning an extra turn on `inspect`.
+4. **Cross-Platform `Resolver` Role Parity & Expanded Zero-Model Instant Commands (`src/freefall/live/resolve.py`, `src/freefall/instant.py`)**:
+   - Extend `TEXT_ROLES`, `BUTTON_ROLES`, `ROLE_WORDS`, and `INTERACTIVE` in `resolve.py` to support normalized Linux/Windows roles (`field`, `combobox`, `password`, `button`, `link`, `checkbox`, `radio`, `tab`, `menuitem`, `text`, `row`, `cell`, `disclosure`).
+   - Expand `instant.py` with safe, exact-phrase zero-model commands (`copy`, `paste`, `cut`, `select all`, `redo`, `scroll left/right`, `scroll to top/bottom`) passing through `SafetyGate`, keeping quoted phrases literal and longer tasks routed to the model.
+5. **Verification, Live `Xvfb` Proof & Receipts**:
+   - Add `tests/test_linux_platform_cli.py` and `tests/test_cycle3_recovery_instant.py` (including real `Xvfb` end-to-end verification of `list_displays`, `cursor_position`, `MSSBackend` blackout, `make demo`, `freefall doctor`, and `freefall bench capture`).
+   - Run targeted + regression pytest suites, live `Xvfb` verification, `ruff check`, `ruff format --check`, static CI gates (`pins`, `conflicts`, `workflows`, `leaks` on changed files), `ci-swift-lint`, `mypy`, and `gitleaks`; commit, push, and record all exact receipts and honest gaps in `receipts/cycle3.md`.

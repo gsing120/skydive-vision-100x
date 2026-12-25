@@ -119,10 +119,10 @@ def test_missing_quartz_says_what_is_missing(monkeypatch):
 
 
 def test_another_platform_says_there_is_no_enumeration(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "freebsd")
     with pytest.raises(CaptureError) as caught:
         displays.list_displays()
-    assert "linux" in str(caught.value)
+    assert "freebsd" in str(caught.value)
 
 
 def test_the_list_is_main_first_then_left_to_right(monkeypatch):

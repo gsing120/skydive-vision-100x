@@ -58,7 +58,7 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
 _SCROLL = re.compile(
-    r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
+    r"^scroll\s+(up|down|left|right)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
 )
 _NUM = {"a": 1, "one": 1, "1": 1, "two": 2, "three": 3, "four": 4, "five": 5}
@@ -90,6 +90,13 @@ _SHORTCUT_PHRASES = {
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
+    "redo": r"redo(?:\s+(?:that|it|this))?|rehac(?:er|e)(?:\s+eso)?",
+    "copy": r"copy(?:\s+(?:that|it|this))?|copi(?:a|ar)(?:\s+eso)?",
+    "paste": r"paste(?:\s+(?:that|it|this))?|peg(?:a|ar)(?:\s+eso)?",
+    "cut": r"cut(?:\s+(?:that|it|this))?|cort(?:a|ar)(?:\s+eso)?",
+    "select_all": r"select\s+all|selecciona(?:r)?\s+todo",
+    "scroll_top": r"(?:scroll|go)\s+to\s+(?:the\s+)?top|top\s+of\s+(?:the\s+)?page",
+    "scroll_bottom": r"(?:scroll|go)\s+to\s+(?:the\s+)?bottom|bottom\s+of\s+(?:the\s+)?page",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
 # These keys mean something else outside a browser: cmd+r is Run in Xcode and
@@ -150,7 +157,22 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
         return ("cmd", "[") if mac else ("alt", "left")
     if name == "forward":
         return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    if name == "redo":
+        return ("cmd", "shift", "z") if mac else ("control", "y")
+    if name == "scroll_top":
+        return ("cmd", "up") if mac else ("control", "home")
+    if name == "scroll_bottom":
+        return ("cmd", "down") if mac else ("control", "end")
+    key = {
+        "find": "f",
+        "reload": "r",
+        "new_tab": "t",
+        "undo": "z",
+        "copy": "c",
+        "paste": "v",
+        "cut": "x",
+        "select_all": "a",
+    }[name]
     return ("cmd" if mac else "control", key)
 
 
@@ -293,7 +315,7 @@ def match(
 
     m = _SCROLL.match(low)
     if m:
-        sign = 1 if m.group(1) == "down" else -1
+        direction = m.group(1)
         notches = DEFAULT_NOTCHES
         if m.group(2):
             notches = int(m.group(2))
@@ -302,7 +324,10 @@ def match(
         elif m.group(3):
             word = m.group(3)
             notches = 8 if "lot" in word else DEFAULT_NOTCHES if word == "more" else 1
-        return Intent("scroll", dy=sign * notches * NOTCH_PX)
+        delta = notches * NOTCH_PX
+        if direction in ("left", "right"):
+            return Intent("scroll", dx=-delta if direction == "left" else delta)
+        return Intent("scroll", dy=-delta if direction == "up" else delta)
 
     m = _PAGE_SCROLL.match(low)
     if m:

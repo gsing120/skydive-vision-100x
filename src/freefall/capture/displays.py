@@ -1,4 +1,4 @@
-"""Display enumeration and cursor position: Quartz on macOS, Win32 on Windows."""
+"""Display enumeration and cursor position: Quartz (macOS), Win32 (Windows), X11 (Linux)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from .errors import CaptureError
 def _quartz():
     if sys.platform != "darwin":
         raise CaptureError(
-            f"display enumeration is macOS (Quartz) and Windows (Win32) only; there is none on {sys.platform}"
+            f"display enumeration is macOS (Quartz), Windows (Win32), and Linux (X11) only; there is none on {sys.platform}"
         )
     try:
         import Quartz  # noqa: N813
@@ -60,6 +60,10 @@ def list_displays() -> list[DisplayGeometry]:
         from .displays_win import list_displays as _win_list
 
         return _win_list()
+    if sys.platform.startswith("linux"):
+        from .displays_linux import list_displays as _linux_list
+
+        return _linux_list()
     return _list_displays_quartz()
 
 
@@ -68,6 +72,10 @@ def cursor_position() -> tuple[float, float]:
         from .displays_win import cursor_position as _win_cursor
 
         return _win_cursor()
+    if sys.platform.startswith("linux"):
+        from .displays_linux import cursor_position as _linux_cursor
+
+        return _linux_cursor()
     return _cursor_position_quartz()
 
 

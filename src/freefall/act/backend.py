@@ -12,6 +12,11 @@ def live_backend():
         from .windows import WindowsBackend
 
         return WindowsBackend()
+    if sys.platform.startswith("linux"):
+        raise RuntimeError(
+            "Python CLI --live OS injection is macOS/Windows only; on Linux use freefall-linux "
+            "(--mode background --private NAME) or --dry-run"
+        )
     from .quartz import QuartzBackend
 
     return QuartzBackend()

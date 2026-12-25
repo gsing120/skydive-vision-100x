@@ -70,6 +70,10 @@ class UserInputMonitor:
                     self.killswitch.trigger(self.error)
                 self._ready.set()
             return
+        if sys.platform.startswith("linux"):
+            self.error = "Linux CLI dry-run input monitor is unavailable (use freefall-linux for XInput2)"
+            self._ready.set()
+            return
         self._run_quartz()
 
     def _run_quartz(self) -> None:

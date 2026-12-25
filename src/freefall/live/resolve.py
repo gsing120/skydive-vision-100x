@@ -24,7 +24,16 @@ from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField"}
+TEXT_ROLES = {
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "password",
+}
 BUTTON_ROLES = {
     "AXButton",
     "AXMenuButton",
@@ -34,7 +43,14 @@ BUTTON_ROLES = {
     "AXRadioButton",
     "AXTab",
     "AXMenuItem",
+    "button",
+    "link",
+    "checkbox",
+    "radio",
+    "tab",
+    "menuitem",
 }
+STATIC_TEXT_ROLES = {"AXStaticText", "text"}
 ROLE_WORDS: dict[str, set[str]] = {
     "field": TEXT_ROLES,
     "box": TEXT_ROLES,
@@ -43,11 +59,11 @@ ROLE_WORDS: dict[str, set[str]] = {
     "searchbox": TEXT_ROLES,
     "bar": TEXT_ROLES,
     "button": BUTTON_ROLES,
-    "password": {"AXSecureTextField"},
-    "link": {"AXLink"},
-    "checkbox": {"AXCheckBox"},
-    "tab": {"AXTab", "AXRadioButton"},
-    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "password": {"AXSecureTextField", "password"},
+    "link": {"AXLink", "link"},
+    "checkbox": {"AXCheckBox", "checkbox"},
+    "tab": {"AXTab", "AXRadioButton", "tab", "radio"},
+    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem", "menuitem"},
 }
 ORDINALS = {
     "first": 1,
@@ -99,7 +115,10 @@ STOP = {
     "tap",
 }
 INTERACTIVE = (
-    TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
+    TEXT_ROLES
+    | BUTTON_ROLES
+    | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "cell", "row", "image", "slider"}
+    | STATIC_TEXT_ROLES
 )
 
 
@@ -145,7 +164,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     role = c.get("role", "")
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
-    if role == "AXStaticText":
+    if role in STATIC_TEXT_ROLES:
         s *= 0.8
     elif role not in INTERACTIVE:
         s *= 0.6
@@ -182,7 +201,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     counts: dict[str, int] = {}
     for _, c in group:
         counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
-    role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
+    role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r not in STATIC_TEXT_ROLES))
     group = sorted(
         (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
     )

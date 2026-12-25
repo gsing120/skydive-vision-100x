@@ -772,6 +772,7 @@ class Brain:
         self.extra_images: list[Frame] = []
         self._inspect_source: Frame | None = None
         self._retry_zoom: tuple[Frame, list[Frame]] | None = None
+        self._auto_zoomed_pts: list[tuple[int, int]] = []
         self.interrupted = asyncio.Event()
         self._reading: asyncio.Timeout | None = None  # the wait for the model's next chunk
         # Why each pending interrupt was raised, in order: a user takeover, the
@@ -2203,12 +2204,59 @@ class Brain:
             ok = self.tasks.done(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
 
-    def _inspect(self, cmd: Command, frame: Frame) -> None:
-        """Crop the region from the newest frame for the next turn, plus AX info."""
+    def _crop_region(
+        self, frame: Frame, left: int, top: int, right: int, bottom: int, *, label_prefix: str = "inspect"
+    ) -> Frame | None:
+        """Crop and upscale `(left, top, right, bottom)` from `frame` as a JPEG Frame."""
         from io import BytesIO
 
         from PIL import Image
 
+        if right <= left or bottom <= top:
+            return None
+        box = (left, top, right, bottom)
+        img = Image.open(BytesIO(frame.jpeg))
+        crop = img.crop(box)
+        scale = min(4.0, 640 / max(crop.width, crop.height, 1))
+        if scale > 1:
+            crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
+        buf = BytesIO()
+        crop.convert("RGB").save(buf, "JPEG", quality=80)
+        return Frame(
+            jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"{label_prefix} {box}"
+        )
+
+    def _auto_zoom_on_miss(self, cmd: Command) -> None:
+        """Attach a zoomed crop around a pixel click/double that caused no screen change."""
+        if cmd.verb not in ("click", "double") or "x" not in cmd.args or "y" not in cmd.args:
+            return
+        if self.extra_images:
+            return
+        x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        if any(abs(x - zx) <= 16 and abs(y - zy) <= 16 for zx, zy in self._auto_zoomed_pts):
+            return
+        frame = self.ring.newest() or self._frame_at_mutation
+        if frame is None or frame.width < 16 or frame.height < 16:
+            return
+        half_w = max(80, min(160, frame.width // 5))
+        half_h = max(60, min(120, frame.height // 5))
+        left = max(0, x - half_w)
+        top = max(0, y - half_h)
+        right = min(frame.width, x + half_w)
+        bottom = min(frame.height, y + half_h)
+        try:
+            zoom = self._crop_region(frame, left, top, right, bottom, label_prefix="auto-zoom around missed click")
+        except Exception:
+            return
+        if zoom is None:
+            return
+        self._auto_zoomed_pts = (self._auto_zoomed_pts + [(x, y)])[-8:]
+        self._inspect_source = frame
+        self.extra_images.append(zoom)
+        self._log("auto_zoom", x=x, y=y, box=[left, top, right, bottom])
+
+    def _inspect(self, cmd: Command, frame: Frame) -> None:
+        """Crop the region from the newest frame for the next turn, plus AX info."""
         a = cmd.args
         left, top = max(0, a["x"]), max(0, a["y"])
         right, bottom = min(frame.width, a["x"] + a["w"]), min(frame.height, a["y"] + a["h"])
@@ -2217,17 +2265,11 @@ class Brain:
             return
         box = (left, top, right, bottom)
         try:
-            img = Image.open(BytesIO(frame.jpeg))
-            crop = img.crop(box)
-            scale = min(4.0, 640 / max(crop.width, crop.height, 1))
-            if scale > 1:
-                crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
-            buf = BytesIO()
-            crop.convert("RGB").save(buf, "JPEG", quality=80)
+            crop_frame = self._crop_region(frame, left, top, right, bottom, label_prefix="inspect")
+            if crop_frame is None:
+                return
             self._inspect_source = frame
-            self.extra_images.append(
-                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
-            )
+            self.extra_images.append(crop_frame)
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")
             return
@@ -3125,6 +3167,7 @@ class Brain:
                         f"No visible screen change after {cmd.as_written}. "
                         "Verify the target position or try a different control."
                     )
+                    self._auto_zoom_on_miss(cmd)
             self._last_mutating_cmd = None
         return no_change
 
@@ -3401,6 +3444,7 @@ class Brain:
         result = RunResult("max_turns")
         turn = 0
         self._retry_zoom = None
+        self._auto_zoomed_pts.clear()
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
         while turn < self.cfg.max_turns:

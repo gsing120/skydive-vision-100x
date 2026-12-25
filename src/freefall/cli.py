@@ -163,6 +163,31 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
 
 
 # ---------------------------------------------------------------------- doctor
+def _mic_perm_row() -> tuple[str, str, str]:
+    try:
+        import sounddevice
+    except ImportError:
+        return ("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'")
+    except Exception:  # PortAudio missing or broken; doctor must still finish.
+        return ("Microphone", "unavailable", "--voice could not load PortAudio")
+    try:
+        # Query the same format as mic_chunks without starting a recording.
+        _call_with_timeout(
+            lambda: sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16"),
+            _MIC_QUERY_TIMEOUT_S,
+        )
+    except TimeoutError:
+        return (
+            "Microphone",
+            "unverified",
+            f"--voice: the default input did not answer the 16 kHz mono PCM16 query"
+            f" within {_MIC_QUERY_TIMEOUT_S:g} s (audio driver stuck?)",
+        )
+    except Exception:
+        return ("Microphone", "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16")
+    return ("Microphone", "ok", "--voice (default input supports 16 kHz mono PCM16)")
+
+
 def _perm_checks_windows() -> list[tuple[str, str, str]]:
     """Windows has no TCC-style permission prompts; report what applies."""
     rows = []
@@ -180,32 +205,59 @@ def _perm_checks_windows() -> list[tuple[str, str, str]]:
             "--live" + ("" if elevated else " (elevated targets need running as administrator)"),
         )
     )
-    try:
-        import sounddevice
-    except ImportError:
-        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
-    except Exception:  # PortAudio missing or broken; doctor must still finish.
-        rows.append(("Microphone", "unavailable", "--voice could not load PortAudio"))
-    else:
-        try:
-            # Query the same format as mic_chunks without starting a recording.
-            _call_with_timeout(
-                lambda: sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16"),
-                _MIC_QUERY_TIMEOUT_S,
-            )
-        except TimeoutError:
-            rows.append(
+    rows.append(_mic_perm_row())
+    return rows
+
+
+def _perm_checks_linux() -> list[tuple[str, str, str]]:
+    """Linux environment diagnostics: display server, capture, AT-SPI, input, mic."""
+    from .capture.displays_linux import detect_display_server, has_atspi_bus, has_pipewire_lib
+
+    rows = []
+    server = detect_display_server()
+    has_x11 = bool((os.environ.get("DISPLAY") or "").strip())
+    if server == "x11":
+        rows.append(("Display server", "ok", f"X11 (DISPLAY={os.environ.get('DISPLAY')})"))
+        rows.append(
+            ("Screen capture", "ok", "mss X11 capture + password-manager blackout (freefall-linux for Private mode)")
+        )
+    elif server == "wayland":
+        detail = f"Wayland (WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY') or 'xdg'})"
+        if has_x11:
+            detail += f" + XWayland (DISPLAY={os.environ.get('DISPLAY')})"
+        rows.append(("Display server", "ok", detail))
+        pw_ok = has_pipewire_lib()
+        rows.append(
+            (
+                "Screen capture",
+                "ok" if pw_ok or has_x11 else "missing",
                 (
-                    "Microphone",
-                    "unverified",
-                    f"--voice: the default input did not answer the 16 kHz mono PCM16 query"
-                    f" within {_MIC_QUERY_TIMEOUT_S:g} s (audio driver stuck?)",
-                )
+                    "Wayland ScreenCast via freefall-linux" + ("; XWayland mss ok" if has_x11 else "")
+                    if pw_ok
+                    else "libpipewire-0.3.so.0 missing (install libpipewire for freefall-linux Wayland capture)"
+                ),
             )
-        except Exception:
-            rows.append(("Microphone", "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16"))
-        else:
-            rows.append(("Microphone", "ok", "--voice (default input supports 16 kHz mono PCM16)"))
+        )
+    else:
+        rows.append(
+            (
+                "Display server",
+                "unavailable",
+                "no DISPLAY or WAYLAND_DISPLAY set (start X11/Xvfb for local capture, or run freefall-linux --fake)",
+            )
+        )
+        rows.append(("Screen capture", "unavailable", "requires X11 DISPLAY/Xvfb or Wayland ScreenCast"))
+    rows.append(
+        (
+            "Accessibility (AT-SPI)",
+            "ok" if has_atspi_bus() else "not detected",
+            "AT-SPI bus for freefall-linux --mode background --private"
+            if has_atspi_bus()
+            else "AT-SPI session bus not detected (needs dbus + at-spi2-core for background mode)",
+        )
+    )
+    rows.append(("Input injection", "dry-run only", "Python CLI runs dry-run; acting runs use freefall-linux"))
+    rows.append(_mic_perm_row())
     return rows
 
 
@@ -272,6 +324,8 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
 def _perm_checks() -> list[tuple[str, str, str]]:
     if sys.platform == "win32":
         return _perm_checks_windows()
+    if sys.platform.startswith("linux"):
+        return _perm_checks_linux()
     return _perm_checks_macos()
 
 
@@ -587,6 +641,18 @@ def terminal_permission_fixes(
     fixes: list[str] = []
     mac = mac or app_status.mac_version()
     for name, status, _why in perms:
+        if name == "Display server" and status == "unavailable":
+            fixes.append(
+                "No X11 or Wayland display server is active: set DISPLAY (e.g. X11 or Xvfb) for local capture, "
+                "or run freefall-linux --fake."
+            )
+            continue
+        if name == "Screen capture" and status == "missing":
+            fixes.append(
+                "libpipewire-0.3.so.0 is missing for Wayland ScreenCast capture: install libpipewire "
+                "(or run under an X11/XWayland DISPLAY for mss capture)."
+            )
+            continue
         if name == "Microphone":
             if status == "DENIED":
                 fixes.append(
@@ -619,6 +685,13 @@ def _model_fixes(
         fixes.append(
             "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
+        )
+    elif not usable and sys.platform.startswith("linux"):
+        fixes.append(
+            "No model is reachable: no API key in the environment and no local server running. Pick one: "
+            "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
+            "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
+            "To try it with no model at all: freefall run --provider fake:demo --decider local --text hi"
         )
     elif not usable:
         fixes.append(
@@ -824,7 +897,7 @@ def cmd_doctor(args) -> int:
         from .capture.displays import cursor_position, list_displays
 
         print("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
+        unit = "pt" if sys.platform == "darwin" else "px"
         for d in list_displays():
             main = " main" if d.is_main else ""
             print(
@@ -866,14 +939,16 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    selection = app_selection() if sys.platform == "darwin" else (None, None)
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
     brain_up = _port_open("127.0.0.1", 8765)
-    if sys.platform == "win32":
-        how = "start with freefall serve"
-    else:
+    if sys.platform == "darwin":
         how = "Freefall.app starts one by itself; by hand: freefall serve"
+    elif sys.platform.startswith("linux"):
+        how = "start with freefall serve (or freefall-linux)"
+    else:
+        how = "start with freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
     if args.ping:
@@ -963,6 +1038,12 @@ async def _run_async(args, cfg: Config) -> int:
     from .telemetry import Telemetry
 
     live = bool(args.live)
+    if live and sys.platform.startswith("linux"):
+        print(
+            "refusing --live: Python CLI OS injection is macOS/Windows only; on Linux use "
+            "freefall-linux (--mode background --private NAME) or --dry-run."
+        )
+        return 2
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
@@ -1017,7 +1098,7 @@ async def _run_async(args, cfg: Config) -> int:
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
     )
-    unit = "px" if sys.platform == "win32" else "pt"
+    unit = "pt" if sys.platform == "darwin" else "px"
     out(
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
@@ -1050,7 +1131,7 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch=killswitch,
         printer=out,
         cursor=cursor_position,
-        ax_chain=None if sys.platform == "win32" else element_chain,
+        ax_chain=element_chain if sys.platform == "darwin" else None,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1506,7 +1587,7 @@ class _ExactArgs(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = _ExactArgs(
         prog="freefall",
-        description="Voice-and-screen computer-use agent for macOS and Windows",
+        description="Voice-and-screen computer-use agent for macOS, Windows, and Linux",
     )
     p.add_argument("--version", action="version", version=f"freefall {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
