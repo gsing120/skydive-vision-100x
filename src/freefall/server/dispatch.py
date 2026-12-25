@@ -24,6 +24,7 @@ from ..commands import (
     Command,
     describe_command,
     parse_line,
+    visible,
 )
 from ..elements import _clean_text
 from ..platforms import resolve_platform
@@ -196,7 +197,9 @@ class WireGate(SafetyGate):
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=visible(
+                what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""), controls=False
+            ),
             countdown_s=60,
         )
         await s.label("Working")
@@ -500,6 +503,7 @@ def client_to_session(at, frame):
 
 
 class SessionBrain(Brain):
+    executor: WireSink
     recording: Recording | None = None
     _recoveries = 0
     _refused_line = None  # the last action line, when the client refused it
@@ -784,7 +788,9 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, *, observed: dict | None = None):
+        """Run direct command lines. `observed`: the observation the caller
+        bound them to; its element numbers then mean the list it was shown."""
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
@@ -803,9 +809,18 @@ class SessionBrain(Brain):
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
-        if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
+        parsed = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+        commands = [c for c in parsed if isinstance(c, Command)]
+        if len(commands) != len(parsed) or any("\n" in line or "\r" in line for line in lines):
             raise ValueError("invalid command batch")
+        if observed is not None and any(
+            "el" in c.args and c.args.get("table") != observed["element_table"] for c in commands
+        ):
+            # The same number can name another control in a newer list.
+            raise ValueError(
+                "stale observation_id: the element list changed since observe (or it listed none); "
+                "call freefall_observe again"
+            )
         self.task = "Direct commands"
         # The gate names what a pixel click lands on from this table (a
         # password field, a Pay button), as in a model turn.
@@ -826,6 +841,10 @@ class SessionBrain(Brain):
                         newest = self.ring.newest() or frame
                         self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
                         self._table_for = newest.seq
+                    if i == 1 and observed is not None:
+                        # Again after both waits for the element list: a key
+                        # goes wherever the focus is now.
+                        self.executor.s.check_observation(observed)
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra

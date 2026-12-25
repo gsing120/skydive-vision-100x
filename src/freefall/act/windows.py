@@ -9,9 +9,12 @@ from __future__ import annotations
 import ctypes
 import time
 from ctypes import wintypes
+from typing import Any
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
 from .events import OSEvent
+
+_ctypes: Any = ctypes
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -191,7 +194,7 @@ class WindowsBackend:
 
     def __init__(self) -> None:
         ensure_dpi_aware()
-        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32 = _ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
 
@@ -201,7 +204,7 @@ class WindowsBackend:
         array = (INPUT * len(inputs))(*inputs)
         sent = self._user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
         if sent != len(inputs):
-            err = ctypes.get_last_error()
+            err = _ctypes.get_last_error()
             raise OSError(
                 err or 1,
                 f"SendInput failed ({sent}/{len(inputs)} events); the target window may be elevated (UIPI)",

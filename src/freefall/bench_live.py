@@ -38,6 +38,7 @@ import wave
 from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .audio.sources import resample
 from .config import Config
@@ -161,9 +162,10 @@ class Bench:
         self.fixture = fixture
         self.out_dir = out_dir
         self.log = log
-        self.hub = None
+        self.hub: Any = None  # a server Hub once start_brain runs
         self.port = 0
-        self.server = None
+        self.server: Any = None  # its websockets server
+        self.planner_scripts: list[str] = []  # offline planner turns, from calibrate()
 
     async def read_label(self, ident: str) -> str:
         p = await asyncio.create_subprocess_exec(
@@ -335,12 +337,19 @@ class Bench:
         r = RunResult(mode, i, client)
         counter = {"calls": 0, "images": 0}
         orig = session_mod.get_decider
-        session_mod.get_decider = lambda spec, cfg: CountingDecider(orig(spec, cfg), counter)
+
+        def counting_decider(spec: str, config: Config | None = None) -> Any:
+            return CountingDecider(orig(spec, config), counter)
+
+        session_mod.get_decider = counting_decider
         orig_provider = session_mod.get_provider
         if planner.startswith("fake:fixture"):
             from .providers.fake import FakeProvider
 
-            session_mod.get_provider = lambda spec, cfg: FakeProvider("fixture", script=self.planner_scripts)
+            def fixture_provider(spec: str, config: Config | None = None) -> Any:
+                return FakeProvider("fixture", script=self.planner_scripts)
+
+            session_mod.get_provider = fixture_provider
         self.cfg.provider = planner
         await self.fixture_up()
         tag = mode if client == "headless" else f"{mode}-{client}"
@@ -411,6 +420,7 @@ class Bench:
             else:
                 if s.job:
                     await asyncio.wait({s.job}, timeout=1)
+                assert tele is not None and tele.path is not None  # a planner run records to a file
                 tele.close()
                 from .live.base import PRICES, STT_PER_MIN
 

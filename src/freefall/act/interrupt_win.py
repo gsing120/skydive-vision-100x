@@ -10,8 +10,11 @@ from __future__ import annotations
 import ctypes
 import threading
 from ctypes import wintypes
+from typing import Any
 
 from .._win32 import OUR_TAG
+
+_ctypes: Any = ctypes
 
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
@@ -65,7 +68,7 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+HOOKPROC = _ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 
 def key_event(wparam: int, info: KBDLLHOOKSTRUCT) -> tuple[str, int, bool] | None:
@@ -145,12 +148,12 @@ def run_hook(monitor) -> None:
     hmod = kernel32.GetModuleHandleW(None)
     h_keyboard = user32.SetWindowsHookExW(WH_KEYBOARD_LL, kb_proc, hmod, 0)
     if not h_keyboard:
-        monitor.error = f"could not install keyboard hook (Windows error {ctypes.get_last_error()})"
+        monitor.error = f"could not install keyboard hook (Windows error {_ctypes.get_last_error()})"
         monitor._ready.set()
         return
     h_mouse = user32.SetWindowsHookExW(WH_MOUSE_LL, mouse_proc_ref, hmod, 0)
     if not h_mouse:
-        err = ctypes.get_last_error()
+        err = _ctypes.get_last_error()
         user32.UnhookWindowsHookEx(h_keyboard)
         monitor.error = f"could not install mouse hook (Windows error {err})"
         monitor._ready.set()
@@ -162,7 +165,7 @@ def run_hook(monitor) -> None:
         while not monitor.error:
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if ret == -1:
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _ctypes.WinError(_ctypes.get_last_error())
             if ret == 0:
                 break
     finally:

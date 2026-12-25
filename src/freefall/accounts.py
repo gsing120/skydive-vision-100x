@@ -26,6 +26,7 @@ import os
 import signal
 import subprocess
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -107,15 +108,15 @@ CLIS = (
 _CONFIG_VARS = ("CLAUDE_CONFIG_DIR",)  # where a CLI keeps its own settings; never a key
 
 
-def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
+def find(cli: AgentCLI, env: Mapping[str, str] | None = None, home: Path | None = None) -> str | None:
     """Absolute path to a trusted `cli.binary`, or None. Looks only; never installs."""
     if chatgpt.ownership_issue():
         return None
-    env = os.environ if env is None else env
+    env_map: Mapping[str, str] = os.environ if env is None else env
     if cli.id == "codex":
-        return chatgpt.find_codex(None, env=env, home=home)
+        return chatgpt.find_codex(None, env=env_map, home=home)
     seen: set[str] = set()
-    for folder in [*chatgpt._candidate_dirs(home or Path.home()), *chatgpt._path_dirs(env)]:
+    for folder in [*chatgpt._candidate_dirs(home or Path.home()), *chatgpt._path_dirs(env_map)]:
         if folder in seen or not chatgpt._safe_owner(Path(folder)):
             continue
         seen.add(folder)

@@ -120,3 +120,53 @@ Deliver **first-class Linux CLI & X11 capture/privacy parity, closed-loop visual
 5. **Verification, Live `Xvfb` Proof & Receipts**:
    - Add `tests/test_linux_platform_cli.py` and `tests/test_cycle3_recovery_instant.py` (including real `Xvfb` end-to-end verification of `list_displays`, `cursor_position`, `MSSBackend` blackout, `make demo`, `freefall doctor`, and `freefall bench capture`).
    - Run targeted + regression pytest suites, live `Xvfb` verification, `ruff check`, `ruff format --check`, static CI gates (`pins`, `conflicts`, `workflows`, `leaks` on changed files), `ci-swift-lint`, `mypy`, and `gitleaks`; commit, push, and record all exact receipts and honest gaps in `receipts/cycle3.md`.
+
+
+---
+
+## Cycle 4 — Live Voice+Screen Agent Hardening, Perceptual Replan Immunity, AX-Aware MCP Observation, Static Type-Safety Burn-Down & Offline Rust Parity Verification
+
+### (a) What was missing in the prompt/plan so far
+1. **Always-on Live mode (`src/freefall/live/agent.py`) missed the Cycle 1–3 upgrades**:
+   - **Cross-platform prompt bug**: `LIVE_PROMPT` was formatted once at import time from `sys.platform` (`"Windows PC"` or `"Mac"`), ignoring `session.platform` — telling Linux clients (and Windows clients connected to a Linux/macOS brain) they are `"on the user's Mac"` and to emit `press cmd+a` instead of `press ctrl+a`.
+   - **Color-blind & ambient-blind Live video streaming**: `diff_box(prev, cur)` converted frames to grayscale `L` only (dropping isoluminant UI state changes such as red `(255, 0, 0)` -> green `(0, 128, 0)` badges) and applied zero ambient-motion masking. On any screen with a live clock, video, spinner, or animated banner, `LiveAgent._frames()` streamed redundant frames or ticker crops on every tick, inflating multimodal token spend and distracting the Live model.
+   - **Non-duplex Live sessions lacked fail-closed spoken `"Stop!"`**: `LiveAgent._on_event` only ran `_spoken_stop()` when `self.duplex` was `True`, leaving standard Gemini Live (`gemini-live-1`, `gemini-4-live`), OpenAI Realtime (`gpt-realtime-2.1`), and Qwen sessions reliant on the cloud model voluntarily calling `task(op="stop")` when the user said `"Stop!"`.
+   - **Unbounded, freshness-blind Live target refs (`@tN`) & blind scroll execution**: `LiveAgent.refs` retained resolved coordinates indefinitely across screen scrolls, geometry/display changes, capture holds, target-app switches, and stops — letting `click @t1` land on stale coordinates after UI changes — and `tool_act` never checked post-action frames with `verify_scroll` when a newer frame had already arrived.
+2. **Full-screen mid-stream replanning was blind to ambient motion, and blip-retries reused stale inspect zooms (`src/freefall/brain/loop.py`)**:
+   - `Brain._replan_watch()` only skipped ambient motion when the client supplied both `changed_rect` and an `ElementTable` (`_already_changing` + `_same_elements`). In full-screen sessions (Linux/Windows/macOS default), every ambient ticker or video frame triggered a cloud `needs_replan` decider call.
+   - On transient provider blip retries (`blip_retried` in `Brain._run()`), `self.extra_images` restored prior `inspect` zoom crops unconditionally even if the screen frame changed during the backoff sleep (unlike the `unreadable` retry path, which gated zooms through `_retry_zoom`).
+3. **MCP `freefall_observe` omitted screen geometry, platform, target app, and accessibility elements (`src/freefall/server/session.py`, `src/freefall/mcp/__init__.py`)**:
+   - External MCP agents received only a raw JPEG + `seq` + `observation_id`, forcing pixel guesswork even when a Private-mode client was already streaming a fresh `ElementTable` (`#N role "name" @x,y`).
+4. **Static type-safety debt (`143` upstream `mypy` errors) & unverified Rust brain/protocol parity**:
+   - `pyproject.toml` tracks `mypy` in report-only mode (`143` errors across 35 files, including latent `None`-dereference and protocol-attribute bugs in `brain/loop.py`, `live/`, `commands.py`, `elements.py`, `tasks/__init__.py`, `server/dispatch.py`, `cli.py`).
+   - Cycles 0–3 never executed the offline-compilable Rust brain & protocol crates (`freefall-protocol`, `freefall-pycompat`, `freefall-lines`, `freefall-gate`) despite their lockfile dependencies being present locally.
+
+### (b) Why it was not built yet
+- Cycles 1–3 tackled the foundational layers sequentially: Cycle 1 built the pure-Pillow perceptual verifier (`capture/verify.py`), MCP `observation_id` bindings, and bounded holds in the planner loop; Cycle 2 tackled hands-free/PTT VAD and early STT stop preemption; Cycle 3 brought first-class Linux X11 capture/blackout/CLI parity, auto-zoom recovery, and normalized AX roles in `live/resolve.py`.
+- `LiveAgent`, `Brain._replan_watch()`, `freefall_observe` AX/geometry enrichment, static `mypy` burn-down, and offline Rust brain/protocol parity execution were deliberately deferred until those underlying primitives (`verify.py`, `displays_linux.py`, `resolve.py` role parity) were in place.
+
+### (c) Rewritten 100x Prompt for Cycle 4
+Propagate Cycle 1–3's perceptual verification, fail-closed safety, and cross-platform rigor into the **always-on Live voice+screen agent**, **mid-stream replan watcher**, **MCP observation surface**, **static type safety (`mypy`)**, and **Rust brain/protocol parity verification** — with zero new dependencies, 100% backward compatibility with JSON Schema v1 and upstream tests, and preserved MIT attribution:
+
+1. **Live Voice+Screen Agent 100x Upgrade (`src/freefall/live/agent.py`)**:
+   - Add `live_prompt(platform: str | None = None) -> str` parameterized by `resolve_platform(platform)` (`Mac` + `cmd`, `Windows PC` + `ctrl`, `Linux desktop` + `ctrl`); keep `LIVE_PROMPT = live_prompt()` exported for backward compatibility and use `live_prompt(getattr(self.s, "platform", None))` in `LiveAgent.start()`.
+   - Upgrade `diff_box(prev, cur, threshold=24, *, ambient_tiles=())` to RGB max-channel (`L-infinity`) diff (catching isoluminant color transitions) with optional ambient-tile masking so ambient tickers/clocks are skipped (`LiveMetrics.ambient_skipped`, exposed in `summary()`) and `prefers_crops` boxes tighten strictly around real non-ambient changes. Wire a bounded rolling frame history + `ambient_tile_mask` into `LiveAgent._frames()` while preserving full-screen transition handling (`test_live_burst.py`).
+   - Enable universal fail-closed spoken `"Stop!"` (`_spoken_stop()`) across **all** Live backends (not only `self.duplex`), clearing `heard_stop` cleanly on `activity(active=True)` and on any subsequent non-stop user `transcript_in`.
+   - Bind Live `@tN` refs to lightweight `_RefBinding` metadata (`frame_seq`, geometry, `display`, `hold_generation`, `target_app`, and a 33×33 RGB crop around `(x, y)`), cap ref storage at 64 entries, clear refs on `_spoken_stop()`, and fail closed in `_resolve_line()` / `tool_draw()` whenever target app, capture hold generation, geometry, or the local perceptual patch around `(x, y)` changed since `find`.
+   - In non-dry-run `tool_act()`, when a newer post-action frame is already present in `self.s.ring` after a `scroll`, run zero-wait `verify_scroll()` and attach a non-breaking `"warning"` field if no viewport movement was observed.
+2. **Perceptual Mid-Stream Replan Immunity & Blip-Retry Zoom Safety (`src/freefall/brain/loop.py`)**:
+   - Upgrade `Brain._replan_watch()` to check `meaningful_change()` against pre-turn + observed baseline frames when window count and frame geometry match `base` (and either no AX table is active or `_same_elements` holds), skipping wasted `needs_replan` cloud decider calls on real ambient-only frames (`replans_skipped += 1`) while preserving synthetic-frame fallback and immediate replanning on real dialogs/changes.
+   - Fix `blip_retried` in `Brain._run()` to gate restored inspect crops via `_retry_zoom` when `source is not None and zooms`, preventing stale inspect zooms from attaching to a newer post-sleep frame.
+3. **AX-Aware & Geometry-Aware MCP `freefall_observe` (`src/freefall/server/session.py`, `src/freefall/mcp/__init__.py`)**:
+   - Enrich `Session.call("observe")` with strictly additive fields: `width`, `height`, `platform`, `target_app`, and (when a fitting `ElementTable` is available for the target app) `elements` (`table.lines()`) + `elements_truncated`, updating `freefall_observe` documentation accordingly.
+4. **Static Type-Safety Burn-Down (`mypy` across `src/freefall/`)**:
+   - Eliminate latent `None`-dereference, protocol-attribute, platform-guard, and annotation errors across `src/freefall/`, driving `mypy` from `143` errors down to `0` (verified with zero regressions across Python tests and Rust gate/lines parity fixtures).
+5. **Comprehensive Tests, Offline Rust Brain/Protocol Verification & Receipts**:
+   - Add `tests/test_cycle4_live_replan_mcp.py` covering cross-platform `live_prompt`, RGB isoluminant + ambient-immune `diff_box` / `_frames`, universal spoken `"Stop!"` on non-duplex backends, `@tN` freshness & perceptual patch staleness, non-blocking Live `scroll` warning, full-screen perceptual `_replan_watch` immunity + pixel dialog detection, blip-retry zoom frame safety, and AX/geometry-aware `freefall_observe`.
+   - Run targeted + broad Python regression suites, offline Rust tests for `freefall-protocol`, `freefall-pycompat`, `freefall-lines`, and `freefall-gate` (including `--release --test backtracking` timing guard) + `cargo fmt --check`, `ruff check`, `ruff format --check`, `mypy`, static CI gates (`pins`, `conflicts`, `workflows`, `leaks` on changed files), `ci-swift-lint`, and `gitleaks`; commit, push, and write `receipts/cycle4.md`.
+
+---
+
+## Finish pass Dec 25, 2026 (loops stopped)
+
+Gurvir stopped the improvement loops after Cycle 4 partial work. Sonnet 5.6 completed Cycle 4 with refinements, Opus 5.6 supervised (approved with fixes, patch applied). Full detail and exact test counts: `receipts/finish-dec25.md`. No further cycles.

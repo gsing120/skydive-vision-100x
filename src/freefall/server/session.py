@@ -1225,24 +1225,32 @@ class Session:
         self._observations.clear()
         return count
 
-    def issue_observation(self, frame: Frame) -> str:
-        """Issue a cryptographic single-use observation token bound to `frame`,
-        capture hold generation, mode, and target app."""
-        obs_id = "obs_" + secrets.token_urlsafe(18)
-        self._observations[obs_id] = {
+    def observed_state(self, frame: Frame) -> dict:
+        """What an act on `frame` is checked against. Read it as the frame is
+        picked, before any await: whatever lands later, even while observe is
+        still answering, has to be found."""
+        return {
             "frame_seq": frame.seq,
             "frame_t": frame.t,
             "frame": frame,
             "hold_generation": self._frame_generation,
             "mode": self.mode,
             "target_app": self.target_app,
-            "baseline_frames": list(self.ring.latest(4)),
+            "baseline_frames": [f for f in self.ring.latest(4) if f.seq <= frame.seq],
         }
+
+    def issue_observation(self, frame: Frame, element_table: str | None = None, state: dict | None = None) -> str:
+        """Issue a cryptographic single-use observation token bound to `frame`,
+        capture hold generation, mode, target app, and the id of the element
+        list shown with it (None when none was). `state`: observed_state(frame)
+        read earlier."""
+        obs_id = "obs_" + secrets.token_urlsafe(18)
+        self._observations[obs_id] = {**(state or self.observed_state(frame)), "element_table": element_table}
         while len(self._observations) > MAX_OBSERVATIONS:
             self._observations.popitem(last=False)
         return obs_id
 
-    def consume_observation(self, observation_id: object) -> None:
+    def consume_observation(self, observation_id: object) -> dict:
         """Atomically consume a single-use `observation_id` and fail closed if
         unknown, replayed, invalidated, or visually superseded outside ambient motion."""
         if not isinstance(observation_id, str) or not observation_id.startswith("obs_"):
@@ -1250,6 +1258,12 @@ class Session:
         binding = self._observations.pop(observation_id, None)
         if binding is None:
             raise ValueError("invalid or already-used observation_id: call freefall_observe again before acting")
+        self.check_observation(binding)
+        return binding
+
+    def check_observation(self, binding: dict) -> None:
+        """Refuse when capture was held, the mode or target app changed, Stop
+        was pressed or the screen changed since `binding` was observed."""
         if self.frames_held is not None or binding["hold_generation"] != self._frame_generation:
             raise ValueError("stale observation_id: screen capture was held since observe; call freefall_observe again")
         if binding["mode"] != self.mode or binding["target_app"] != self.target_app:
@@ -1269,7 +1283,9 @@ class Session:
                 raise ValueError(
                     "stale observation_id: screen geometry changed since observe; call freefall_observe again"
                 )
-            chg = meaningful_change(observed, newest, baseline_frames=binding["baseline_frames"])
+            # A tile has to have moved twice before observe to count as motion:
+            # one change (a menu closing) says nothing about what comes next.
+            chg = meaningful_change(observed, newest, baseline_frames=binding["baseline_frames"], ambient_min_hits=2)
             if chg.changed:
                 raise ValueError(
                     f"stale observation_id: screen changed since observe (seq {binding['frame_seq']} -> "
@@ -1893,14 +1909,33 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
+                state = self.observed_state(f)  # before the await below
+                # The element list for this frame, if the client has read one:
+                # an older list does not describe the picture sent with it.
+                table = None
+                if self.target_app and not self.local:
+                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    if table is not None and table.frame_seq < f.seq:
+                        table = None
+                    if self.frames_held is not None:
+                        raise ValueError(self.held_message())
+                out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
-                    observation_id=self.issue_observation(f),
+                    width=f.width,
+                    height=f.height,
+                    # The real OS, not the rule set a nameless client gets (platforms.py).
+                    platform=self.platform or {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux"),
+                    target_app=self.target_app,
+                    observation_id=self.issue_observation(f, table.table if table else None, state),
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if table is not None:
+                    out["elements"] = table.lines()
+                    out["elements_truncated"] = table.truncated
+                return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":
@@ -1938,12 +1973,13 @@ class Session:
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
-                if "observation_id" in args and args["observation_id"] is not None:
-                    self.consume_observation(args["observation_id"])
+                observed = None
+                if args.get("observation_id") is not None:
+                    observed = self.consume_observation(args["observation_id"])
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    return await self.brain().raw(args["lines"], observed=observed)
 
                 self.job = asyncio.create_task(act())
                 try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import sqlite3
 import time
 from collections.abc import Callable
@@ -89,6 +90,7 @@ class TaskStore:
             # Titles are the user's requests, stored as asked: a task is re-run
             # from its title, so it is never scrubbed.
             self._write_history("task_add", title, cur.lastrowid)
+        assert cur.lastrowid is not None
         return Task(cur.lastrowid, title, status)
 
     def _deactivate(self) -> None:
@@ -128,12 +130,12 @@ class TaskStore:
             rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id")
         return [self._row(r) for r in rows]
 
-    def recent(self, limit: int) -> list[Task]:
+    def recent(self, limit: int) -> builtins.list[Task]:
         """The last tasks, in the same order as list()."""
         rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id DESC LIMIT ?", (limit,))
         return [self._row(r) for r in rows][::-1]
 
-    def note_targets_since(self, note_id: int) -> list[tuple[int, int | None]]:
+    def note_targets_since(self, note_id: int) -> builtins.list[tuple[int, int | None]]:
         """Notes are append-only. Return new note ids and their targets without loading the text."""
         return self.db.execute("SELECT id, task_id FROM notes WHERE id > ? ORDER BY id", (note_id,)).fetchall()
 
@@ -154,11 +156,11 @@ class TaskStore:
         cur = self.db.execute(
             "INSERT INTO notes (task_id, text, created) VALUES (?,?,?)", (task_id, stored, time.time())
         )
-        if stored != text:
+        if stored != text and cur.lastrowid is not None:
             self._raw_notes[cur.lastrowid] = text
         self.db.commit()
 
-    def notes(self, task_id: int | None = None, limit: int = 10) -> list[str]:
+    def notes(self, task_id: int | None = None, limit: int = 10) -> builtins.list[str]:
         if task_id is None:
             rows = self.db.execute("SELECT id, text FROM notes ORDER BY id DESC LIMIT ?", (limit,))
         else:

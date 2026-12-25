@@ -37,6 +37,7 @@ written inside it never run.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Union
 
@@ -190,6 +191,25 @@ def element_text(cmd: "Command") -> str:
     target app, so callers treat this as untrusted app text."""
     el = command_element(cmd)
     return element_describe(el) if el else ""
+
+
+# Drawn as nothing or as a blank, yet str.isprintable() is true for them.
+# U+FE0E and U+FE0F are left alone: they follow ordinary emoji.
+_BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0d\uffa0\U000e0100-\U000e01ef]")
+
+
+def visible(text: str, *, controls: bool = True) -> str:
+    """`text` with each invisible or reordering character spelled out
+    (`\\u{202E}`), for a person deciding whether to approve a line. With
+    `controls` off, control characters stay as they are: the confirm request
+    carries typed keys such as backtab to the client verbatim."""
+    kept = () if controls else ("Cc",)
+    return "".join(
+        c
+        if (c.isprintable() and not _BLANK.match(c)) or unicodedata.category(c) in ("Zs", *kept)
+        else f"\\u{{{ord(c):04X}}}"
+        for c in text
+    )
 
 
 def describe_command(cmd: "Command") -> str:
@@ -399,7 +419,7 @@ def parse_line(
     if verb == "ink":
         sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
         sub_verb = draw.DRAW_ALIASES.get(sub.group(1).lower(), sub.group(1).lower()) if sub else ""
-        if sub_verb not in INK_VERBS:
+        if sub is None or sub_verb not in INK_VERBS:
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
         verb, rest = sub_verb, sub.group(2).strip()
 
@@ -410,7 +430,7 @@ def parse_line(
         # Guide mode: show a place (the pointer overlay flies there with a label).
         pm = re.match(rf"({_NUM})[\s,]+({_NUM})(.*)$", rest, re.S)
         xy = _nums([pm.group(1), pm.group(2)], 2) if pm else None
-        if xy is None:
+        if pm is None or xy is None:
             return bad('point needs X Y: point X Y "label"')
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
@@ -544,20 +564,20 @@ def parse_line(
         return Command("wait", {"ms": v[0]}, raw, index)
 
     if verb == "task":
-        sub, _, tail = rest.partition(" ")
-        sub = sub.lower()
-        if sub == "add":
+        task_sub, _, tail = rest.partition(" ")
+        task_sub = task_sub.lower()
+        if task_sub == "add":
             if _unterminated_quote(tail):
                 return bad("unterminated quoted string")
             text = _unquote(tail)
             if not text:
                 return bad("task add needs text")
             return Command("task", {"op": "add", "text": text}, raw, index)
-        if sub in {"activate", "done"}:
+        if task_sub in {"activate", "done"}:
             tid = tail.strip().strip('"')
             if not re.fullmatch(r"[0-9]{1,18}", tid):
-                return bad(f"task {sub} needs a numeric ID")
-            return Command("task", {"op": sub, "id": int(tid)}, raw, index)
+                return bad(f"task {task_sub} needs a numeric ID")
+            return Command("task", {"op": task_sub, "id": int(tid)}, raw, index)
         return bad("task needs add|activate|done")
 
     return None
@@ -718,7 +738,7 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
-        if self.space == NORM1000:
+        if self.space == NORM1000 and self.width is not None and self.height is not None:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
             if isinstance(p, Command):

@@ -16,7 +16,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import AsyncIterator, Callable, Iterable, Protocol, TextIO
+from typing import Any, AsyncIterator, Callable, Iterable, Protocol, Sequence, TextIO
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -412,7 +412,7 @@ def shortcut_chords(cmd: Command, held: Iterable[str] = ()) -> list[set[str]]:
     return []
 
 
-def _matches(keys: set[str], combos: list[set[str]], exact: list[set[str]] = ()) -> bool:
+def _matches(keys: set[str], combos: list[set[str]], exact: Sequence[set[str]] = ()) -> bool:
     return any(keys == c if c in exact else c <= keys for c in combos)
 
 
@@ -515,7 +515,7 @@ def show_task(task: str) -> bool:
     if SHOW_TASK.search(task) or (MARK_TASK.search(task) and not MARK_ACTION.search(task)):
         return True
     m = FIND_TASK.search(task)
-    return bool(m) and not ACTION_AFTER.search(task, m.end())
+    return m is not None and not ACTION_AFTER.search(task, m.end())
 
 
 # A task that asks a question: a spoken answer (say, answer) can be the whole
@@ -763,6 +763,7 @@ class Brain:
         self.ax_chain = ax_chain
         self.user_idle = user_idle
         self.confirmed: list[str] = []
+        self.task: str = ""
         self.feedback: list[str] = []
         self.transcript: list[str] = []
         self.hints: list[str] = []
@@ -1033,7 +1034,7 @@ class Brain:
         if moves_focus(cmd):
             self._focus = None
 
-    def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
+    def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Future[Any] | None) -> None:
         self._not_run(cmd)
         if assessment is not None:
             assessment.cancel()
@@ -1094,7 +1095,7 @@ class Brain:
         self._log("guide_refused", line=cmd.raw)
         self._finish_timing(timing)
 
-    def refuses_draw(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
+    def refuses_draw(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Future[Any] | None) -> bool:
         """Check a draw line once (capability and limits). True: refused here,
         with feedback for the model; the run goes on (a drawing is not an action)."""
         if cmd.verb not in draw.ALL_DRAW_VERBS:
@@ -1115,7 +1116,9 @@ class Brain:
         self._finish_timing(timing)
         return True
 
-    def skips_past_stroke_limit(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
+    def skips_past_stroke_limit(
+        self, cmd: Command, timing: ActionTiming, assessment: asyncio.Future[Any] | None
+    ) -> bool:
         """Count a line against this turn's mouse-drawing limits, once, in
         command order. True: it went past a limit, or an earlier line did, so
         it is skipped. A drawing is otherwise bounded only by the model's
@@ -1258,7 +1261,7 @@ class Brain:
         v, a = cmd.verb, cmd.args
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
-        screen = list(self.table.elements.values()) if self.table is not None else []
+        screen: list[dict] = list(self.table.elements.values()) if self.table is not None else []
         out: list[dict | None] = []
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
         if v in ("press", "hold", "type", "el_type"):
@@ -1706,6 +1709,8 @@ class Brain:
             # A yes for this app: the ask recorded it as the target (clearing
             # pending) and the app the user answered in.
             target, answered_in = self._refocus_target, self._answered_in
+            if target is None:
+                return self._refuse_keys(cmd, "no_target")
             front = await asyncio.to_thread(self.front_app.front_pid)
             if front != target and front != answered_in:
                 return self._refuse_keys(cmd, "other_app_in_front")
@@ -1783,7 +1788,7 @@ class Brain:
         cmd: Command,
         timing: ActionTiming,
         frame: Frame,
-        assessment: asyncio.Task | None = None,
+        assessment: asyncio.Future[Any] | None = None,
         plan: dict | None = None,
     ) -> None:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
@@ -2408,7 +2413,7 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
-        parts = dict(
+        parts: dict[str, Any] = dict(
             task=self.task,
             frame=frame,
             turn=turn,
@@ -2989,6 +2994,10 @@ class Brain:
         right after our own action) triggers a `needs_replan` question."""
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
+        # What was already moving when it looked. Never extended with frames
+        # that arrive during the turn: one of those may be the start of the
+        # very change being looked for.
+        replan_baseline: list[Frame] = list(self.ring.latest(4)) if hasattr(self.ring, "latest") else []
         while True:
             await asyncio.sleep(0.1)
             f = self.ring.newest()
@@ -2999,16 +3008,40 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
-                # The area that changed was already changing (a video, a
-                # ticker) and accessibility sees nothing new: the plan still
-                # holds, and no frame goes to a model. A change in a new area
-                # always gets its frame asked about: a dialog drawn only in
-                # pixels, a window of another app or a table past its caps
-                # leaves the table as it was.
-                self.replans_skipped += 1
-                self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
-                continue
+            same_geom = (
+                base is not None
+                and f.meta.get("windows") == base.meta.get("windows")
+                and (f.width, f.height) == (base.width, base.height)
+            )
+            table_same: bool | None = None
+            if self._already_changing(f):
+                table_same = await self._same_elements(f, base)
+                if table_same:
+                    # The area that changed was already changing (a video, a
+                    # ticker) and accessibility sees nothing new: the plan still
+                    # holds, and no frame goes to a model. A change in a new area
+                    # always gets its frame asked about: a dialog drawn only in
+                    # pixels, a window of another app or a table past its caps
+                    # leaves the table as it was.
+                    self.replans_skipped += 1
+                    self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
+                    continue
+            if same_geom and base is not None:
+                # Perceptual ambient immunity: works even in full-screen sessions
+                # (no changed_rect or AX table), while honoring AX tables when
+                # present. Only motion seen twice before the request is masked;
+                # `_changing_areas` is not, since it already holds this frame's
+                # own rect. Undecodable frames count as changed, so they ask.
+                chg = meaningful_change(base, f, baseline_frames=replan_baseline, ambient_min_hits=2)
+                if not chg.changed:
+                    if self.table is None or self.elements is None:
+                        ok_ax = True
+                    else:
+                        ok_ax = table_same if table_same is not None else await self._same_elements(f, base)
+                    if ok_ax:
+                        self.replans_skipped += 1
+                        self._log("replan_skipped", frame_seq=f.seq, why=f"perceptual: {chg.reason}")
+                        continue
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
@@ -3507,7 +3540,8 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                early_thresh = self.cfg.early_done_threshold
+                if p is not None and early_thresh is not None and p >= early_thresh:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
@@ -3516,7 +3550,8 @@ class Brain:
                     result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
                     turn -= 1  # that planner turn was abandoned before it acted
                     break
-                self._hold.set()
+                if self._hold is not None:
+                    self._hold.set()
                 self._hold = None
             try:
                 n, stopped = await turn_task
@@ -3555,8 +3590,13 @@ class Brain:
                         break
                     # The failed call took the previous turn's feedback and
                     # extra pictures with it: the same turn gets them again.
+                    # Inspect/auto-zoom crops stay gated on their source frame
+                    # so a screen change during backoff never inherits stale zooms.
                     self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
-                    self.extra_images = images_before + self.extra_images
+                    if source is not None and zooms:
+                        self._retry_zoom = (source, zooms)
+                    else:
+                        self.extra_images = images_before + self.extra_images
                     turn -= 1  # the same turn again
                     continue
                 result.status, result.error = "error", error_text(exc)

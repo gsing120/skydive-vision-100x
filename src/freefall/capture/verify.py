@@ -277,12 +277,48 @@ def _expand_ambient_strips(raw_ambient: set[int]) -> set[int]:
     return expanded
 
 
+def tile_changes(
+    before: ImageLike,
+    after: ImageLike,
+    *,
+    threshold: int = 3,
+) -> set[int] | None:
+    """Return tile indices (`0..GRID_COLS*GRID_ROWS-1`) whose RGB max-channel
+    MAD between `before` and `after` is at least `threshold`, or `None` if
+    either frame is undecodable or their sizes differ."""
+    dec_a, dec_b = _decode_thumb_rgb(before), _decode_thumb_rgb(after)
+    if dec_a is None or dec_b is None or dec_a[1] != dec_b[1]:
+        return None
+    mads = _tile_mads(dec_a[0], dec_b[0])
+    return {i for i, v in enumerate(mads) if v >= threshold}
+
+
+def recurring_ambient_tiles(
+    transitions: Sequence[set[int]],
+    *,
+    min_hits: int = 2,
+) -> set[int]:
+    """Return ambient tile indices that changed in at least `min_hits`
+    localized transitions (clocks, tickers, spinners, videos), ignoring
+    whole-screen switches (`>60%` of tiles) and one-shot UI state changes."""
+    total_tiles = GRID_COLS * GRID_ROWS
+    max_pair_tiles = int(total_tiles * _MAX_AMBIENT_PAIR_FRACTION)
+    counts: dict[int, int] = {}
+    for moving in transitions:
+        if 0 < len(moving) <= max_pair_tiles:
+            for idx in moving:
+                counts[idx] = counts.get(idx, 0) + 1
+    raw = {idx for idx, hits in counts.items() if hits >= min_hits}
+    return _expand_ambient_strips(raw) if raw else set()
+
+
 def ambient_tile_mask(
     baseline_frames: Sequence[ImageLike] = (),
     exclude_rects: Iterable[Sequence[int | float]] = (),
     *,
     frame_size: tuple[int, int],
     ambient_threshold: int = 3,
+    ambient_min_hits: int = 1,
 ) -> set[int]:
     """Return tile indices (`0..GRID_COLS*GRID_ROWS-1`) that were already changing
     before the action (videos, tickers, animated banners, clocks).
@@ -302,12 +338,14 @@ def ambient_tile_mask(
 
     total_tiles = GRID_COLS * GRID_ROWS
     max_pair_tiles = int(total_tiles * _MAX_AMBIENT_PAIR_FRACTION)
-    observed_motion: set[int] = set()
+    hits: dict[int, int] = {}
     for prev, curr in zip(decoded, decoded[1:]):
         mads = _tile_mads(prev, curr)
         moving = {i for i, v in enumerate(mads) if v >= ambient_threshold}
         if 0 < len(moving) <= max_pair_tiles:
-            observed_motion |= moving
+            for i in moving:
+                hits[i] = hits.get(i, 0) + 1
+    observed_motion = {i for i, n in hits.items() if n >= ambient_min_hits}
     if observed_motion:
         ambient |= _expand_ambient_strips(observed_motion)
     return ambient
@@ -322,6 +360,7 @@ def meaningful_change(
     tile_threshold: int = 4,
     mad_threshold: float = 2.0,
     ambient_threshold: int = 3,
+    ambient_min_hits: int = 1,
 ) -> ScreenChange:
     """Decide whether `after` shows a real UI reaction outside ambient-motion tiles."""
     raw_a, raw_b = _raw_bytes(before), _raw_bytes(after)
@@ -345,6 +384,7 @@ def meaningful_change(
         exclude_rects,
         frame_size=size_a,
         ambient_threshold=ambient_threshold,
+        ambient_min_hits=ambient_min_hits,
     )
     mads = _tile_mads(thumb_a, thumb_b)
     total = GRID_COLS * GRID_ROWS

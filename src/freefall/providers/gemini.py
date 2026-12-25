@@ -97,7 +97,9 @@ class GeminiProvider:
         self._key = api_key
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
-        self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        self.thinking: dict | None = (
+            default_thinking(self.model) if thinking == "auto" else (thinking if isinstance(thinking, dict) else None)
+        )
         self.timing = StreamTiming()
 
     async def stream(

@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 LSAPPINFO = "/usr/bin/lsappinfo"
 OPEN = "/usr/bin/open"
@@ -123,9 +123,10 @@ def _win32() -> SimpleNamespace:
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    win_ctypes: Any = ctypes
+    user32 = win_ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = win_ctypes.WinDLL("kernel32", use_last_error=True)
+    enum_proc = win_ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD

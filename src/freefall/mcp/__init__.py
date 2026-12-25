@@ -144,7 +144,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, single-use observation_id, mode, label and task states."""
+        """Return the latest JPEG plus frame sequence, width/height, platform, target_app,
+        single-use observation_id, label, mode, task states, and (when a target app has streamed an
+        accessibility table for this frame) numbered `elements` (`#N role "name" @x,y`) for
+        `press #N`/`type #N`. Pass observation_id with those lines so the numbers cannot drift."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -185,7 +188,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Run validated command lines in order through safety in the current mode. Coordinates are
         JPEG pixels. At most 12 lines per call (the shared act cap); a longer batch is refused
         whole and no line runs. Pass `observation_id` from `freefall_observe` for single-use
-        screen-freshness binding (fails closed if replayed, stopped, held, or visually superseded)."""
+        screen-freshness binding: it fails closed if replayed, stopped, held, visually superseded,
+        or if a `#N` line no longer means the element list that observe returned."""
         kwargs: dict[str, object] = {"lines": lines}
         if observation_id is not None:
             kwargs["observation_id"] = observation_id

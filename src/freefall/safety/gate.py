@@ -77,6 +77,7 @@ from ..commands import (
     element_names,
     element_role,
     quote,
+    visible,
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
@@ -1133,7 +1134,7 @@ def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
                 continue
             if nxt == "(" and text.startswith("$((", i):
                 pairs = _paren_pairs(text) if pairs is None and not legacy else pairs
-                if legacy or _arithmetic(pairs, i + 1, limit):
+                if legacy or (pairs is not None and _arithmetic(pairs, i + 1, limit)):
                     stack.append(["ar", "", 0, limit, limit, 0, False, False, False])
                     out.append("$((")
                     i += 3
@@ -1226,7 +1227,7 @@ def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
                 pairs = _paren_pairs(text) if pairs is None else pairs
             if c == '"':
                 stack.append(["dq", "", 0, limit, limit, 0, False, False, False])
-            elif dparen and (legacy or _arithmetic(pairs, i, limit)):
+            elif dparen and (legacy or (pairs is not None and _arithmetic(pairs, i, limit))):
                 stack.append(["ar", "", 0, limit, limit, 0, False, False, False])
                 out.append("((")
                 i += 2
@@ -2547,9 +2548,9 @@ class SafetyGate:
                 return why
         if under and not els:
             # Only a description (`button "Pay now"`): read it as that element.
-            el = _described(under)
-            if el is not None:
-                if why := always_ask_target(el, screen, context):
+            desc_el = _described(under)
+            if desc_el is not None:
+                if why := always_ask_target(desc_el, screen, context):
                     return f"{why.split(':', 1)[0]}: {under}"
             elif cat := always_ask_category(under):
                 return f"{cat}: {under}"
@@ -2581,7 +2582,7 @@ class SafetyGate:
         if cmd.verb == "el_type" and not plain_line(cmd.args["text"]):
             return None
         el = command_element(cmd)
-        if not self.fast_field(el) or self.floor(cmd, "", [el]):
+        if el is None or not self.fast_field(el) or self.floor(cmd, "", [el]):
             return None
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
@@ -2890,7 +2891,8 @@ class SafetyGate:
 
 
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
-    prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
+    what = visible(f"{describe_command(cmd)}  ({verdict.reason})")
+    prompt = f"\n[confirm] {what}. Run it? [y/N] "
     try:
         async with asyncio.timeout(60):
             # Keys typed before the prompt opened are discarded; a failed

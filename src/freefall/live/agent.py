@@ -17,30 +17,48 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import sys
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 from .. import draw
 from ..audio.utterance import is_stop
+from ..capture.verify import (
+    GRID_COLS,
+    GRID_ROWS,
+    patch_changed,
+    recurring_ambient_tiles,
+    tile_changes,
+    verify_scroll,
+)
 from ..commands import MAX_ACT_LINES, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..platforms import resolve_platform
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+_LIVE_OS = {"macos": "Mac", "windows": "Windows PC", "linux": "Linux desktop"}
+
+
+def live_prompt(platform: str | None = None) -> str:
+    """Build the Live mode system prompt for the client's platform."""
+    plat = resolve_platform(platform)
+    os_label = _LIVE_OS[plat]
+    modifier = "cmd" if plat == "macos" else "ctrl"
+    return f"""You are Freefall, a voice and screen assistant on the user's {os_label}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {modifier}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -53,6 +71,9 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+
+LIVE_PROMPT = live_prompt()
 
 # The shared act batch cap (src/freefall/commands.py): the brain refuses a bigger
 # batch too, so the number lives in one place.
@@ -133,6 +154,42 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+MAX_REFS = 64
+_REF_PATCH_RADIUS = 16
+_AMBIENT_MAX_TILES = int(GRID_COLS * GRID_ROWS * 0.60)
+SCROLL_SETTLE_S = 0.15  # a frame this long after a scroll can show its effect
+SCROLL_WAIT_S = 0.6  # how long act waits for such a frame
+
+
+@dataclass(frozen=True)
+class _RefBinding:
+    """Freshness metadata captured when a Live `@tN` target ref is minted."""
+
+    frame_seq: int
+    width: int
+    height: int
+    display: object
+    hold_generation: int
+    target_app: str | None
+    patch: Image.Image | None
+
+
+def _crop_patch(frame: Frame | None, x: int, y: int, radius: int = _REF_PATCH_RADIUS) -> Image.Image | None:
+    """Extract a tiny RGB crop around `(x, y)` for perceptual ref-freshness checks."""
+    if frame is None or not frame.jpeg:
+        return None
+    try:
+        with Image.open(BytesIO(frame.jpeg)) as im:
+            rgb = im.convert("RGB")
+            x0 = max(0, min(rgb.width, int(x) - radius))
+            y0 = max(0, min(rgb.height, int(y) - radius))
+            x1 = max(x0, min(rgb.width, int(x) + radius + 1))
+            y1 = max(y0, min(rgb.height, int(y) + radius + 1))
+            if x1 <= x0 or y1 <= y0:
+                return None
+            return rgb.crop((x0, y0, x1, y1))
+    except Exception:
+        return None
 
 
 @dataclass
@@ -140,6 +197,7 @@ class LiveMetrics:
     started_t: float = 0.0
     frames_sent: int = 0
     frames_skipped: int = 0
+    ambient_skipped: int = 0
     crops_sent: int = 0
     audio_s: float = 0.0
     tool_calls: list[dict] = field(default_factory=list)
@@ -164,21 +222,50 @@ def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
 
 
 def diff_box(
-    prev: Image.Image | None, cur: Image.Image, threshold: int = 24
+    prev: Image.Image | None,
+    cur: Image.Image,
+    threshold: int = 24,
+    *,
+    ambient_tiles: Iterable[int] = (),
 ) -> tuple[float, tuple[int, int, int, int] | None]:
-    """(changed fraction 0..1, bounding box in `cur` pixels) between frames."""
+    """(changed fraction 0..1, bounding box in `cur` pixels) between frames.
+
+    Uses RGB max-channel difference so isoluminant color transitions (e.g., red
+    -> green status badges) are never dropped, and optionally zeros out
+    recurring ambient-motion tiles (clocks, tickers, spinners, playing videos)
+    before computing the bounding box.
+    """
     if prev is None or prev.size != cur.size:
         return 1.0, (0, 0, cur.width, cur.height)
     w = 160
     h = max(1, round(cur.height * w / cur.width))
-    a = prev.convert("L").resize((w, h))
-    b = cur.convert("L").resize((w, h))
-    d = ImageChops.difference(a, b).point(lambda v: 255 if v > threshold else 0)
-    box = d.getbbox()
+    a = (prev if prev.mode == "RGB" else prev.convert("RGB")).resize((w, h))
+    b = (cur if cur.mode == "RGB" else cur.convert("RGB")).resize((w, h))
+    diff = ImageChops.difference(a, b)
+    r, g, bl = diff.split()
+    dmax = ImageChops.lighter(ImageChops.lighter(r, g), bl)
+    mask = dmax.point(lambda v: 255 if v > threshold else 0)
+    tiles = tuple(ambient_tiles)
+    if tiles:
+        drawer = ImageDraw.Draw(mask)
+        for idx in tiles:
+            if 0 <= idx < GRID_COLS * GRID_ROWS:
+                row, col = divmod(idx, GRID_COLS)
+                tx0 = int(col * w / GRID_COLS)
+                ty0 = int(row * h / GRID_ROWS)
+                tx1 = min(w - 1, int((col + 1) * w / GRID_COLS))
+                ty1 = min(h - 1, int((row + 1) * h / GRID_ROWS))
+                drawer.rectangle((tx0, ty0, tx1, ty1), fill=0)
+    box = mask.getbbox()
     if box is None:
         return 0.0, None
     sx, sy = cur.width / w, cur.height / h
-    full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
+    full = (
+        int(box[0] * sx),
+        int(box[1] * sy),
+        min(cur.width, int(box[2] * sx) + 1),
+        min(cur.height, int(box[3] * sy) + 1),
+    )
     frac = (box[2] - box[0]) * (box[3] - box[1]) / (w * h)
     return frac, full
 
@@ -270,6 +357,7 @@ class LiveAgent:
         idle_gap_s: float = 3.0,
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
+        ambient_refresh_s: float = 6.0,
         speak: bool = False,
     ):
         self.s = session
@@ -286,6 +374,9 @@ class LiveAgent:
         # backend's `burst_fps` (public #71): the next step usually depends
         # on what the action just changed on screen.
         self.burst_s = burst_s
+        # Longest the model goes without a change that was held back as
+        # ambient motion: it may have been a real one.
+        self.ambient_refresh_s = ambient_refresh_s
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
@@ -294,6 +385,8 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self._ref_meta: dict[str, _RefBinding] = {}
+        self._ref_seq = 0
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -323,7 +416,8 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        platform = getattr(self.s, "platform", None)
+        await self.backend.connect(live_prompt(platform if isinstance(platform, str) else None), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -387,47 +481,106 @@ class LiveAgent:
         hold = getattr(self.s, "frame_hold", None)
         return hold is not None and hold(f) is not None
 
+    def _just_acted(self) -> bool:
+        return self.last_act_t is not None and self.s.clock.now() - self.last_act_t < self.burst_s
+
+    def _may_hold_back(self) -> bool:
+        """Recurring motion is held back only while nothing is going on: not
+        while the user speaks, after a tool call, or while an act's effect is
+        still arriving."""
+        now = self.s.clock.now()
+        if now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s:
+            return False
+        return not self._just_acted()
+
     async def _frames(self) -> None:
-        """Change-gated frames at <= the backend's fps (paced by activity);
-        crops of small changes for backends that bill each image separately."""
+        """Change-gated frames at <= the backend's fps (paced by activity).
+
+        While nothing is going on, recurring motion (clocks, tickers, videos)
+        is held back, for at most `ambient_refresh_s`. Small changes are
+        cropped for backends that bill each image."""
         ring = self.s.ring
-        last_seq, last_sent, prev = 0, -1e9, None
+        last_seq, last_sent, last_full = 0, -1e9, -1e9
+        seen: Image.Image | None = None  # the screen as the model has been shown it
+        previous: Image.Image | None = None  # the last frame looked at
+        recent: deque[set[int]] = deque(maxlen=4)  # tiles that moved between looks
+        held_back = False  # the screen differs from `seen` only in ambient tiles
         while True:
-            f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
+            wait_s = 5.0
+            if held_back:
+                wait_s = min(wait_s, max(0.05, self.ambient_refresh_s - (time.monotonic() - last_full)))
+            f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=wait_s)
             if f is None:
                 f = ring.newest()
-                idle = getattr(self.backend, "idle_s", 0.0)
                 # While the client holds frames the newest one may be stale:
-                # never resend it as if it were the screen now.
-                held = getattr(self.s, "frames_held", None) is not None or (f is not None and self.frame_held(f))
-                if f is not None and prev is not None and idle > self.keepalive_s and not held:
-                    await self.backend.send_frame(f)  # keeps the 120 s idle timer away
-                continue
+                # never send it as if it were the screen now.
+                if f is None or getattr(self.s, "frames_held", None) is not None or self.frame_held(f):
+                    held_back = False
+                    continue
+                if not held_back:
+                    idle = getattr(self.backend, "idle_s", 0.0)
+                    if seen is not None and idle > self.keepalive_s:
+                        await self.backend.send_frame(f)  # keeps the 120 s idle timer away
+                    continue
             # Wait out the gap, but wake early when the user starts talking.
             while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
                 await asyncio.sleep(min(wait, 0.1))
             f = ring.newest()
+            if f is None:
+                continue
             last_seq = f.seq
             if self.frame_held(f):
                 self.metrics.frames_skipped += 1
+                held_back = False
                 continue
             try:
                 with Image.open(BytesIO(f.jpeg)) as im:
                     img = im.convert("RGB")
             except Exception:
                 continue
-            frac, box = diff_box(prev, img)
+            moving = None
+            if previous is not None and previous.size == img.size:
+                moving = tile_changes(previous, img)
+            previous = img
+            if moving is None or len(moving) > _AMBIENT_MAX_TILES or self._just_acted():
+                # A new screen, or the agent's own effect on it: not motion
+                # to learn, and nothing learned before still applies.
+                recent.clear()
+                moving = None
+            # Judged on the looks before this one, so a one-time change is
+            # never masked. Still looks count too: what stops moving is forgotten.
+            ambient = recurring_ambient_tiles(list(recent))
+            if ambient and not self._may_hold_back():
+                ambient = set()
+            if moving is not None:
+                recent.append(moving)
+            frac, box = diff_box(seen, img, ambient_tiles=ambient)
+            refresh = False
             if box is None:
-                self.metrics.frames_skipped += 1
-                continue
-            send, note = f, ""
-            if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
+                held_back = bool(ambient) and diff_box(seen, img)[1] is not None
+                refresh = held_back and time.monotonic() - last_full >= self.ambient_refresh_s
+                if not refresh:
+                    self.metrics.frames_skipped += 1
+                    self.metrics.ambient_skipped += held_back
+                    continue
+            send, note, shown = f, "", img
+            if not refresh and self.backend.prefers_crops and seen is not None and frac < self.crop_below:
                 send, note = self._crop(f, img, box)
                 self.metrics.crops_sent += 1
+                if ambient:
+                    # Outside the crop the model keeps its old picture.
+                    x, y, w, h = send.meta["crop"]
+                    shown = seen.copy()
+                    shown.paste(img.crop((x, y, x + w, y + h)), (x, y))
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
-                prev = img
+                seen = shown
+                held_back = shown is not img and diff_box(shown, img)[1] is not None
+                if not note:
+                    last_full = last_sent
+            elif refresh:
+                last_full = time.monotonic()  # try again after another interval
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
@@ -499,10 +652,17 @@ class LiveAgent:
             self.user_text = "" if ev.final else text
             self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
             await s.emit("live.transcript", role="user", text=text[-400:], final=ev.final)
-            # The whole utterance, or its last piece ("wait, " + "stop"): a
-            # backend that sends the utterance in pieces gives it as args["last"].
-            if ev.final and self.duplex and (is_stop(ev.text) or is_stop(ev.args.get("last") or "")):
+            # Fail-closed spoken stop across every Live backend (not just
+            # full-duplex): whole utterance or its last piece ("wait, " + "stop").
+            last_piece = ev.args.get("last") or ""
+            if ev.final and (is_stop(ev.text) or is_stop(last_piece)):
                 await self._spoken_stop()
+            elif ev.final and not self.duplex and re.search(r"\w", text):
+                # A backend that reports no speech start: the next whole request
+                # re-opens the tools. A partial that trails the stop does not,
+                # nor does anything a duplex model transcribes (maybe its echo):
+                # there only the start of speech does.
+                self.heard_stop = False
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -518,8 +678,8 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self.heard_stop = False
                 if self.duplex:
-                    self.heard_stop = False
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
@@ -559,11 +719,14 @@ class LiveAgent:
     async def _spoken_stop(self) -> None:
         """The user's whole utterance was a stop word ("stop", "arrête"...):
         stop like Esc twice (tools, a delegated job), drop the agent's queued
-        voice, and refuse its tool calls until the user speaks again."""
+        voice, invalidate cached target refs, and refuse tool calls until the
+        user speaks again."""
         s = self.s
         self.heard_stop = True
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
+        self.refs.clear()
+        self._ref_meta.clear()
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
@@ -616,9 +779,67 @@ class LiveAgent:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
     def _ref(self, found: Found) -> str:
-        key = f"t{len(self.refs) + 1}"
-        self.refs[key] = found
+        self._ref_seq += 1
+        key = f"t{self._ref_seq}"
+        self.refs[key] = replace(found, frame=None)  # the binding below keeps only a patch
+        # A grounding model read the point off a particular frame; an AX
+        # position is current as of now.
+        frame = found.frame or self.s.ring.newest()
+        self._ref_meta[key] = _RefBinding(
+            frame_seq=frame.seq if frame is not None else 0,
+            width=frame.width if frame is not None else 0,
+            height=frame.height if frame is not None else 0,
+            display=frame.meta.get("display") if frame is not None else None,
+            # The frame's own: a hold may have come and gone while a model looked.
+            hold_generation=found.frame.meta.get("hold_generation", 0)
+            if found.frame is not None
+            else getattr(self.s, "_frame_generation", 0),
+            target_app=getattr(self.s, "target_app", None),
+            patch=_crop_patch(frame, found.x, found.y),
+        )
+        while len(self.refs) > MAX_REFS:
+            oldest = next(iter(self.refs))
+            self.refs.pop(oldest, None)
+            self._ref_meta.pop(oldest, None)
         return key
+
+    def _ref_stale_reason(self, key: str, found: Found, frame: Frame | None) -> str | None:
+        binding = self._ref_meta.get(key)
+        if binding is None:
+            return None
+        if getattr(self.s, "target_app", None) != binding.target_app:
+            return "target app changed"
+        if getattr(self.s, "_frame_generation", 0) != binding.hold_generation:
+            return "capture was held"
+        if frame is not None and binding.frame_seq == 0:
+            return "there was no screen when it was found"
+        if frame is not None:
+            if (frame.width, frame.height, frame.meta.get("display")) != (
+                binding.width,
+                binding.height,
+                binding.display,
+            ):
+                return "screen geometry changed"
+            if frame.seq > binding.frame_seq and binding.patch is not None:
+                cur_patch = _crop_patch(frame, found.x, found.y)
+                if cur_patch is not None:
+                    if (
+                        cur_patch.size != binding.patch.size
+                        or patch_changed(binding.patch, cur_patch, (0, 0, cur_patch.width, cur_patch.height)).changed
+                    ):
+                        return "screen changed at target"
+        return None
+
+    async def _locate(self, desc: str) -> tuple[Found | None, str | None]:
+        """Find `desc` now and keep it as a ref. A grounding model takes
+        seconds, so a target that changed while it looked is refused."""
+        found = await self.resolver.find(desc)
+        if found is None:
+            return None, f"could not find {desc!r} on screen"
+        key = self._ref(found)
+        if (why := self._ref_stale_reason(key, found, self.s.ring.newest())) is not None:
+            return None, f"{desc!r} changed while it was being located ({why}); try again"
+        return found, None
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
@@ -638,7 +859,7 @@ class LiveAgent:
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
-        if verb in REF_VERBS and REF.search(resolved):
+        if m_verb is not None and verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
             target_at = len(line) - len(line[m_verb.end() :].lstrip())
@@ -648,14 +869,16 @@ class LiveAgent:
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
                 if desc:
-                    f = await self.resolver.find(desc)
+                    f, problem = await self._locate(desc)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
-                    self._ref(f)
+                        return None, problem
                 else:
-                    f = self.refs.get(m.group(3))
+                    ref_key = m.group(3)
+                    f = self.refs.get(ref_key)
                     if f is None:
-                        return None, f"unknown ref {m.group(3)}"
+                        return None, f"unknown ref {ref_key}"
+                    if (why := self._ref_stale_reason(ref_key, f, self.s.ring.newest())) is not None:
+                        return None, f'ref {ref_key} is stale ({why}); call find again or use @"description"'
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -673,14 +896,18 @@ class LiveAgent:
                 else [(p.args["x"], p.args["y"])]
             )
             for x, y in pts:
+                # Nearness first: the freshness check decodes the frame.
                 near = any(
-                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
+                    abs(f.x - x) <= RAW_TOLERANCE_PX
+                    and abs(f.y - y) <= RAW_TOLERANCE_PX
+                    and self._ref_stale_reason(k, f, frame) is None
+                    for k, f in self.refs.items()
                 )
                 if not near:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
-    async def tool_act(self, lines: list[str] | str = ()) -> dict:
+    async def tool_act(self, lines: Sequence[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -692,6 +919,7 @@ class LiveAgent:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
+        warnings: list[str] = []
         denials = self.denials
         async with self.act_lock:
             if self.denials != denials:
@@ -708,8 +936,10 @@ class LiveAgent:
                     }
                 for line in batch:
                     resolved, err = await self._resolve_line(line.strip())
-                    if err:
-                        return {"ok": False, "done": done, "error": err}
+                    if err or resolved is None:
+                        return {"ok": False, "done": done, "error": err or "invalid line"}
+                    before_frame = self.s.ring.newest()
+                    baseline = list(self.s.ring.latest(4))
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -718,9 +948,38 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
-        return {"ok": True, "done": done}
+                    if getattr(self.s, "mode", "dry-run") != "dry-run" and before_frame is not None:
+                        if note := await self._scroll_note(resolved, before_frame, baseline):
+                            warnings.append(note)
+        result: dict[str, Any] = {"ok": True, "done": done}
+        if warnings:
+            result["warning"] = "; ".join(warnings)
+        return result
 
-    async def tool_draw(self, lines: list[str] | str = ()) -> dict:
+    async def _scroll_note(self, line: str, before: Frame, baseline: list[Frame]) -> str | None:
+        """A warning when a scroll that ran shows no movement. Judged only on a
+        frame taken after it had time to show: an earlier one would report a
+        working scroll as failed, and the model would scroll twice."""
+        parsed = parse_line(line, width=before.width, height=before.height)
+        if not (isinstance(parsed, Command) and parsed.verb == "scroll"):
+            return None
+        settled = self.s.clock.now() + SCROLL_SETTLE_S
+        if await self.s.ring.wait_for(lambda f: f.t > settled, timeout=SCROLL_WAIT_S) is None:
+            return None
+        ver = verify_scroll(
+            before,
+            self.s.ring.newest(),
+            x=parsed.args.get("x"),
+            y=parsed.args.get("y"),
+            dx=parsed.args.get("dx", 0),
+            dy=parsed.args.get("dy", 0),
+            baseline_frames=baseline,
+        )
+        if ver.moved:
+            return None
+        return f"{line}: no viewport movement visible yet ({ver.method}); check the screen before scrolling again"
+
+    async def tool_draw(self, lines: Sequence[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
         draw limits, the client's checks. @"target" becomes its centre."""
         if isinstance(lines, str):
@@ -732,18 +991,27 @@ class LiveAgent:
         # would tell the model it drew everything.
         if len(lines) > DRAW_LINE_LIMIT:
             return {"ok": False, "done": [], "error": f"draw accepts at most {DRAW_LINE_LIMIT} lines. No lines ran."}
-        frame = self.s.ring.newest()
         ready: list[str] = []
         for line in lines:
             line = line.strip()
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
-                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
-                if f is None:
-                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
                 if desc:
-                    self._ref(f)
+                    f, problem = await self._locate(desc)
+                    if f is None:
+                        return {"ok": False, "error": problem}
+                else:
+                    ref_key = m.group(3)
+                    f = self.refs.get(ref_key)
+                    if f is None:
+                        return {"ok": False, "error": f"could not find {ref_key!r} on screen"}
+                    if (why := self._ref_stale_reason(ref_key, f, self.s.ring.newest())) is not None:
+                        return {
+                            "ok": False,
+                            "error": f'ref {ref_key} is stale ({why}); call find again or use @"description"',
+                        }
                 line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
+            frame = self.s.ring.newest()
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
             if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
                 reason = p.reason if isinstance(p, Rejected) else "not a draw line"
@@ -823,6 +1091,7 @@ class LiveAgent:
             "provider": self.backend.name,
             "frames_sent": m.frames_sent,
             "frames_per_min": round(m.frames_sent / mins, 1),
+            "ambient_skipped": m.ambient_skipped,
             "crops_sent": m.crops_sent,
             "audio_s": round(m.audio_s, 1),
             "tool_calls": len(m.tool_calls),

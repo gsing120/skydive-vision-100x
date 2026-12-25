@@ -107,23 +107,28 @@ class GeminiLiveBackend:
         return s._clock() - s.last_send_at
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
+        assert self.session is not None
         chunk = resample_pcm16(pcm, rate, self.audio_rate)
         await self.session.send_audio(chunk, sample_rate=self.audio_rate)
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        assert self.session is not None
         ok = await self.session.send_frame(frame, wait=False)
         if ok:
             self.frames_sent += 1
         return ok
 
     async def send_text(self, text: str) -> None:
+        assert self.session is not None
         await self.session.send_text(text)
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+        assert self.session is not None
         await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
+        assert s is not None
         # Gemini sends the user's words in pieces, and `finished` marks the last
         # piece, not the whole utterance. LiveEvent's final transcript is the
         # whole utterance (as OpenAI Realtime sends it), so the pieces are kept
