@@ -69,14 +69,38 @@ All runs are on this Linux VM (running as root, 4 shared CPUs).
 The full Python suite was run as four parallel shards (8,323 collected), not one run, under heavy load from other builds. Progress marks counted from the shard logs: **8,256 passed, 55 skipped, 7 failed** (8,318 marks; 5 collected tests left no progress mark). All 7 failures are explained and none comes from this diff:
 
 - `test_doctor_data_folder.py::test_a_folder_that_cannot_be_written_is_reported`: runs as root (already in the Cycle 3 receipt).
-- Four `httpx.InvalidURL` failures (`test_speech_model_storage`, `test_voice_local`, `test_local_timeout_1225`, `test_http_client_loops`): this VM's `NO_PROXY` contains `[::1]`, which httpx cannot parse. Re-run with `NO_PROXY`/`no_proxy` unset after the supervisor patch: those 4 plus `test_gate_round5.py` and `test_platform.py`, **30 passed**.
+- Four `httpx.InvalidURL` failures (`test_speech_model_storage`, `test_voice_local`, `test_local_timeout_1225`, `test_http_client_loops`): this VM's `NO_PROXY` contains `[::1]`, which httpx cannot parse. (Unsetting it is not a fix for the whole suite: `test_voice_e2e.py` and some of `test_bench_speed.py` then send loopback calls to the proxy and fail. Use `NO_PROXY=localhost,127.0.0.1`.) Re-run with `NO_PROXY`/`no_proxy` unset after the supervisor patch: those 4 plus `test_gate_round5.py` and `test_platform.py`, **30 passed**.
 - Two 50 ms timing failures (`test_safety_tasks_capture`, `test_instant`) on a loaded machine; both passed on re-run when load fell (supervisor-verified, including on the pre-finish tree).
 
 The timing-sensitive `test_gate_backtracking.py` sweep passed inside shard 2. An earlier single full run was stopped at about 35% inside that file under load and is not quoted as a result.
 
-After the supervisor patch: `tests/test_cycle4_live_replan_mcp.py` **45 passed**; `ruff check` clean; `ruff format --check` 419 files formatted; `mypy` 0 errors in 111 files. The full suite was not re-run with the patch; the supervisor tested the patch on a scratch copy (10 new regression cases fail before, pass after; 16 affected test files green apart from load-timing and a scratch-copy artifact).
+After the supervisor patch: `tests/test_cycle4_live_replan_mcp.py` **45 passed**; `ruff check` clean; `ruff format --check` 419 files formatted; `mypy` 0 errors in 111 files. The full suite was not re-run with the patch before the commit (it has been since: see "Second supervision"); the supervisor tested the patch on a scratch copy (10 new regression cases fail before, pass after; 16 affected test files green apart from load-timing and a scratch-copy artifact).
 
-Rust: `freefall-gate --lib` 33 passed, 2 timing failures under load, both passing 5/5 with the machine quiet (supervisor-verified). No Rust file changed. No result for the lines, protocol or pycompat crates, or the Rust backtracking test.
+Rust: `freefall-gate --lib` 33 passed, 2 timing failures under load, both passing 5/5 with the machine quiet (supervisor-verified). No Rust file changed. That pass had no result for the lines, protocol or pycompat crates, or the Rust backtracking test; the second supervision below ran them.
+
+### Second supervision (Opus 5.6, on the pushed commit `31fc7ba`)
+
+A second Opus 5.6 session read the whole diff and re-ran the checks on the committed tree, which the first review could not. No product code was changed.
+
+**Full Python suite**, in parallel parts, same VM: 8,333 collected (the earlier 8,323 plus the 10 cases the supervisor patch added). First run: **8,255 passed, 55 skipped, 23 failed**. All 23 are explained:
+
+| Failures | Cause | Evidence |
+|---|---|---|
+| 14 in `test_voice_e2e.py`, 4 in `test_bench_speed.py` | This run had `NO_PROXY` unset, so loopback calls went to the VM's proxy | Pass with `NO_PROXY=localhost,127.0.0.1` (54 and 4 passed) |
+| 2 in `test_linux_appimage_signals.py` | The run was a background job, which ignores SIGINT | Pass with normal signal handling (8 passed) |
+| 1 in `test_doctor_data_folder.py` | Runs as root | Passes as root without the permission-bypass capability (9 passed) |
+| 1 in `test_gate_backtracking.py` (the sweep) | Wall-clock limits on a loaded machine | The same sweep in three slices: 6,300 of 6,300 cases, none slow |
+| 1 in `test_cycle4_live_replan_mcp.py` | **A flaky test this pass added** | See below |
+
+**Fixed:** `test_live_sends_a_held_back_change_within_the_refresh_bound` allowed 0.4 s for everything before its first assertion, and its helper gave the frame loop a fixed 50 ms. With each frame comparison slowed to 0.5 s the old test fails and the new one passes. The helper now waits until the frame has been judged. The Live code was right; only the test changed. The file: 45 passed.
+
+**Do the tests catch the faults?** Each behaviour fix (A-E, G-O, and the hidden characters in the confirm summary) was undone in a scratch copy, one at a time: `tests/test_cycle4_live_replan_mcp.py` failed every time. F, the escaping in the terminal prompt and the mypy row were not checked this way.
+
+**Static checks:** `ruff check` and `ruff format --check` clean; `mypy` 0 errors in 111 files; `gate.py` pins, workflows, conflicts and leaks ok; gitleaks found nothing in `31fc7ba`. `LICENSE` is identical to upstream's.
+
+**Rust** (offline, installed stable toolchain, release build): `freefall-lines` 24 passed, `freefall-protocol` 8, `freefall-pycompat` 8, `freefall-gate` 48 (35 unit, 13 parity), 0 failed. Backtracking test: 2 of 3 passed; the third, the full pattern sweep, had not finished after 13 minutes on the shared VM when this was written, so it has no result.
+
+**Visibility:** the fork is public, as `SELECTION.md` records. GitHub does not let a fork of a public repository be made private.
 
 ## Not run, and why
 
@@ -87,7 +111,7 @@ Rust: `freefall-gate --lib` 33 passed, 2 timing failures under load, both passin
 - **`cargo fmt --check`**: rustfmt is not installed. No Rust file changed.
 - **Rust**: run with the installed stable toolchain, not the pinned 1.98.1. Clippy ran with one workspace-manifest warning. No Windows target, no Linux or Windows client crates.
 - **`pip-audit`, `cargo-deny`, `actionlint`, `zizmor`** (`make ci-deps`, `ci-workflows`): not run. No dependency or workflow file changed. `gate.py pins` and `gate.py workflows` ran.
-- **GitHub Actions**: no CI run was checked on the fork.
+- **GitHub Actions**: CI has never run on the fork. Actions are enabled there, but the run list is empty.
 - **Coverage** floor and **benchmarks**: not re-run. No speed claim is made for this pass.
 
 ## Known limits
@@ -103,4 +127,5 @@ Rust: `freefall-gate --lib` 33 passed, 2 timing failures under load, both passin
 - The check for whether an action had an effect (Cycle 1, `brain/loop.py`) still treats one earlier change in an area as motion, so it can report no effect where there was one. Not changed.
 - After a person approves an MCP line, the code re-checks which app is in front but not the screen (older behaviour, found by supervisor reading, not run).
 - On non-duplex Live, a tool call arriving before the final transcript of the request after a spoken stop is refused, and speech ending in "... stop" can trigger a stop. Both fail closed.
-- The full suite was not re-run with the supervisor patch applied (see Verification).
+- A Live ref whose screen patch cannot be read is treated as fresh.
+- An `observation_id` guards the first line of an MCP `act`. Later lines of the same batch are not re-checked against it, because the first one is expected to change the screen.

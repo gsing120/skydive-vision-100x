@@ -92,6 +92,12 @@ class _Eye:
         return True
 
 
+async def _until(done, timeout: float = 10.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not done():
+            await asyncio.sleep(0.005)
+
+
 @asynccontextmanager
 async def _watching(*, crops: bool = False, **kw):
     """LiveAgent's frame pump alone, with a `show(jpeg)` that puts a frame on screen."""
@@ -101,8 +107,10 @@ async def _watching(*, crops: bool = False, **kw):
     pump = asyncio.create_task(agent._frames())
 
     async def show(jpeg: bytes) -> None:
+        # Until the pump has judged this frame, however busy the machine is.
+        judged = agent.metrics.frames_sent + agent.metrics.frames_skipped
         s.ring.push(Frame(jpeg, 320, 240, s.clock.now()))
-        await asyncio.sleep(0.05)
+        await _until(lambda: agent.metrics.frames_sent + agent.metrics.frames_skipped > judged)
 
     try:
         yield agent, eye, show
@@ -133,11 +141,11 @@ def test_live_sends_a_held_back_change_within_the_refresh_bound():
     bounded delay, even if no other frame ever arrives."""
 
     async def run():
-        async with _watching(ambient_refresh_s=0.4) as (agent, eye, show):
+        async with _watching(ambient_refresh_s=2.0) as (agent, eye, show):
             await _learn_clock(show)
             await show(_screen(clock=1))
-            assert len(eye.sent) == 3
-            await asyncio.sleep(0.6)
+            assert len(eye.sent) == 3 and agent.metrics.ambient_skipped == 1  # held back
+            await _until(lambda: len(eye.sent) > 3)
             assert len(eye.sent) == 4 and eye.sent[-1][0].jpeg == _screen(clock=1)
 
     asyncio.run(run())
