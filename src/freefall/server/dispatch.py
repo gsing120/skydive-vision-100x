@@ -13,6 +13,7 @@ from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import NO_ACKNOWLEDGEMENT, STOPPED_BEFORE_SEND, Brain
+from ..capture.verify import patch_changed
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -110,12 +111,7 @@ def stale(cmd, frame, latest, now):
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
     box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
-
-    def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
-
-    return pixels(frame) != pixels(latest)
+    return patch_changed(frame, latest, box).changed
 
 
 def _reported_name(name: str) -> str:

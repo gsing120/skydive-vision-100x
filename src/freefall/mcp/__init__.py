@@ -96,8 +96,8 @@ class Bridge:
             request = dict(op=op, **args)
             if token is not None:
                 request["token"] = token
-            # A mutating request may wait for the user. Bound only read-only queries.
-            deadline = asyncio.timeout(QUERY_TIMEOUT if op in {"observe", "tasks", "task_status"} else None)
+            # A mutating request may wait for the user. Bound read-only queries and priority stop.
+            deadline = asyncio.timeout(QUERY_TIMEOUT if op in {"observe", "tasks", "task_status", "stop"} else None)
             try:
                 async with deadline:
                     writer.write(json.dumps(request).encode() + b"\n")
@@ -144,7 +144,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return the latest JPEG, frame sequence, single-use observation_id, mode, label and task states."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -181,24 +181,32 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
+    async def freefall_act(lines: list[str], observation_id: str | None = None) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are
         JPEG pixels. At most 12 lines per call (the shared act cap); a longer batch is refused
-        whole and no line runs."""
-        return await bridge.call("act", lines=lines)
+        whole and no line runs. Pass `observation_id` from `freefall_observe` for single-use
+        screen-freshness binding (fails closed if replayed, stopped, held, or visually superseded)."""
+        kwargs: dict[str, object] = {"lines": lines}
+        if observation_id is not None:
+            kwargs["observation_id"] = observation_id
+        return await bridge.call("act", **kwargs)
 
     @m.tool()
-    async def freefall_point(instruction: str) -> list[str]:
+    async def freefall_point(instruction: str, observation_id: str | None = None) -> list[str]:
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
-        and a client capturing one target app."""
+        and a client capturing one target app. Optional `observation_id` binds execution to the
+        prior `freefall_observe` frame."""
         instruction = instruction.strip()
         if not instruction:
             # Otherwise the empty line reaches the command parser and comes back
             # as "invalid command batch", which names neither the tool nor the argument.
             raise ValueError("point needs an instruction, e.g. 'Click the \"Apply\" button'")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
-        return await bridge.call("act", lines=[f'point "{quoted}"'])
+        kwargs: dict[str, object] = {"lines": [f'point "{quoted}"']}
+        if observation_id is not None:
+            kwargs["observation_id"] = observation_id
+        return await bridge.call("act", **kwargs)
 
     @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:
@@ -207,7 +215,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_stop() -> dict:
-        """Cancel the current task and pending commands. A fresh frame is required to resume."""
+        """Priority stop: cancel the current task and pending commands, release held input, and
+        invalidate pending observation bindings. A fresh frame is required to resume."""
         return await bridge.call("stop")
 
     @m.tool()

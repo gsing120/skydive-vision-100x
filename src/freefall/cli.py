@@ -996,7 +996,7 @@ async def _run_async(args, cfg: Config) -> int:
         return 2
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live)
+    executor = Executor(exec_backend, clock, killswitch, live=live, max_hold_s=cfg.max_hold_s)
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
@@ -1064,6 +1064,7 @@ async def _run_async(args, cfg: Config) -> int:
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            max_hold_s=cfg.max_hold_s,
         ),
     )
 

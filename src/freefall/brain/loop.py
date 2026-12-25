@@ -23,6 +23,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.verify import ScrollVerification, meaningful_change, verify_scroll
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -301,6 +302,9 @@ class BrainConfig:
     # the system, reach another app or copy the whole screen. Refused here
     # like Background's, with the rest of that turn.
     private_drive: bool = False
+    # Maximum continuous seconds a held key or mouse button may stay down
+    # during a run before the bounded-hold watchdog automatically releases it.
+    max_hold_s: float = 10.0
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -642,7 +646,9 @@ class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
     async def wait_first(self, timeout: float = 5) -> Frame | None: ...
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
+    async def wait_change_after(
+        self, t: float, timeout: float, client_t: float | None = None, *, min_seq: int = 0
+    ) -> Frame | None: ...
     async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None: ...
 
 
@@ -739,6 +745,8 @@ class Brain:
         self._secure_focus = False
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
         self._moving_back = False  # the let-go move back is out and has not finished
+        self._hold_watchdog: asyncio.Task | None = None
+        self.hold_timeouts = 0
         self.decider = decider
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
@@ -786,6 +794,9 @@ class Brain:
         self._last_mutating_cmd: Command | None = None
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
+        self._frame_at_mutation: Frame | None = None  # pre-action frame for perceptual settle/scroll checks
+        self._baseline_at_mutation: list[Frame] = []  # pre-action ring history for ambient-motion masking
+        self.last_scroll_verification: ScrollVerification | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
@@ -1348,6 +1359,42 @@ class Brain:
             return "the element table is older than the frame, so what the line lands on is unknown"
         return ""
 
+    def _has_active_hold(self) -> bool:
+        held = getattr(self.executor, "held", None)
+        return bool(self._held_at is not None or self.gate.held or (held is not None and (held.keys or held.button)))
+
+    def _cancel_hold_watchdog(self) -> None:
+        task, self._hold_watchdog = self._hold_watchdog, None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _sync_hold_watchdog(self) -> None:
+        if not self._has_active_hold():
+            self._cancel_hold_watchdog()
+            return
+        if self.cfg.max_hold_s <= 0 or (self._hold_watchdog is not None and not self._hold_watchdog.done()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._hold_watchdog = loop.create_task(self._hold_watchdog_run())
+
+    async def _hold_watchdog_run(self) -> None:
+        try:
+            await asyncio.sleep(self.cfg.max_hold_s)
+        except asyncio.CancelledError:
+            return
+        if not self._has_active_hold() or self.killswitch.stopped:
+            return
+        self.hold_timeouts += 1
+        self._log("hold_timeout", max_hold_s=self.cfg.max_hold_s)
+        self.print(f"hold_timeout ({self.cfg.max_hold_s:g}s): releasing held input")
+        self.feedback.append(
+            f"Held input exceeded the safety hold limit ({self.cfg.max_hold_s:g}s) and was automatically released."
+        )
+        self.interrupt("hold_timeout")
+
     async def _let_go_before_exit(self, why: str) -> None:
         """A run is ending (done, early done, max turns, timeout, an
         interrupt, an error or a cancel) with the mouse button still down.
@@ -1884,6 +1931,8 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
+        frame_at_mut = self.ring.newest() or frame
+        baseline_at_mut = list(self.ring.latest(4)) if hasattr(self.ring, "latest") else []
         if refocus_error:
             self._restore_gate(held, typed_state)
             res = ExecResult(cmd, error=refocus_error)
@@ -1973,6 +2022,7 @@ class Brain:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
+        self._sync_hold_watchdog()
         if cmd.verb in MUTATING:
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its
@@ -1982,6 +2032,8 @@ class Brain:
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
+                self._frame_at_mutation = frame_at_mut
+                self._baseline_at_mutation = baseline_at_mut
                 self._last_posted_client_t = res.posted_client_t
         if res.error is None:
             if cmd.verb in MUTATING:
@@ -2979,6 +3031,67 @@ class Brain:
             return False
         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
 
+    def _frame_shows_effect(self, candidate: Frame, *, cmd: Command | None = None) -> bool:
+        """True when `candidate` shows a real reaction relative to the pre-action
+        frame, ignoring known ambient-motion regions (videos, tickers, animated
+        banners) and JPEG re-compression noise."""
+        before = self._frame_at_mutation
+        if before is None:
+            return True
+        if cmd is not None and cmd.verb == "scroll":
+            ver = verify_scroll(
+                before,
+                candidate,
+                x=cmd.args.get("x"),
+                y=cmd.args.get("y"),
+                dx=cmd.args.get("dx", 0),
+                dy=cmd.args.get("dy", 0),
+                baseline_frames=self._baseline_at_mutation,
+                exclude_rects=self._changing_areas,
+            )
+            self.last_scroll_verification = ver
+            return ver.moved
+        chg = meaningful_change(
+            before,
+            candidate,
+            baseline_frames=self._baseline_at_mutation,
+            exclude_rects=self._changing_areas,
+        )
+        return chg.changed
+
+    async def _wait_effect_after(
+        self,
+        t: float,
+        timeout: float,
+        client_t: float | None,
+        *,
+        cmd: Command | None = None,
+    ) -> Frame | None:
+        """Wait up to `timeout` for a post-action frame that shows a real
+        non-ambient screen change (or verified scroll), skipping ambient-only
+        ticks (e.g. a live banner or video)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        checked_seq = 0
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            if checked_seq > 0:
+                try:
+                    cand = await self.ring.wait_change_after(t, remaining, client_t=client_t, min_seq=checked_seq)
+                except TypeError:
+                    return None
+            else:
+                cand = await self.ring.wait_change_after(t, remaining, client_t=client_t)
+            if cand is None:
+                return None
+            if self._frame_shows_effect(cand, cmd=cmd):
+                return cand
+            if cand.seq <= checked_seq:
+                return None
+            checked_seq = cand.seq
+
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
         True when a click or a Return since the last settle changed nothing on
@@ -2990,12 +3103,15 @@ class Brain:
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+            cmd = self._last_mutating_cmd
+            changed = await self._wait_effect_after(
+                self._last_dispatch_t,
+                self.cfg.app_response_timeout_s,
+                self._last_dispatch_client_t,
+                cmd=cmd,
             )
-            moved = self._moved_since_mutation(self._last_posted_client_t)
-            if changed is None and not moved and self._last_mutating_cmd is not None:
-                cmd = self._last_mutating_cmd
+            moved = self._moved_since_mutation(self._last_posted_client_t, cmd=cmd)
+            if changed is None and not moved and cmd is not None:
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
@@ -3015,22 +3131,26 @@ class Brain:
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
         shows it (or one was counted since), False when newer frames came and
-        none changed, None when no newer frame came at all (cannot tell).
-        Waits at most app_response_timeout_s. Used where nothing else checks
-        the screen afterwards: an instant scroll (public benchmark, "scroll
-        down" reported done while the page stayed still)."""
+        none showed a non-ambient effect, None when no newer frame came at all
+        (cannot tell). Waits at most app_response_timeout_s. Used where nothing
+        else checks the screen afterwards: an instant scroll (public benchmark,
+        "scroll down" reported done while the page stayed still)."""
         if self._last_dispatch_t is None or self._seq_at_mutation is None:
             return None
-        changed = await self.ring.wait_change_after(
-            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+        cmd = self._last_mutating_cmd
+        changed = await self._wait_effect_after(
+            self._last_dispatch_t,
+            self.cfg.app_response_timeout_s,
+            self._last_dispatch_client_t,
+            cmd=cmd,
         )
-        if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
+        if changed is not None or self._moved_since_mutation(self._last_posted_client_t, cmd=cmd):
             return True
         newest = self.ring.newest()
         return False if newest is not None and newest.seq > self._seq_at_mutation else None
 
-    def _moved_since_mutation(self, client_t: float | None) -> bool:
-        """The ring counted a changed frame since the last click or Return.
+    def _moved_since_mutation(self, client_t: float | None, *, cmd: Command | None = None) -> bool:
+        """The ring counted a changed frame since the last click, scroll or Return.
         Counted, not timed: a coarse clock (Windows) can stamp the frame that
         shows the change with the input's own time, and a client's frame can
         arrive before the input's acknowledgement.
@@ -3043,14 +3163,17 @@ class Brain:
         changes = getattr(self.ring, "changes", 0)
         if c0 is None or changes <= c0:
             return False
-        if client_t is None or self._seq_at_mutation is None:
+        if self._seq_at_mutation is None:
             return True
         new = [f for f in self.ring.latest(1 << 16) if f.changed and f.seq > self._seq_at_mutation]
         if len(new) < changes - c0:
             return True  # some fell out of the ring: their capture time is unknown
         for f in new:
-            cap = f.meta.get("captured")
-            if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap >= client_t:
+            if client_t is not None:
+                cap = f.meta.get("captured")
+                if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap < client_t:
+                    continue
+            if self._frame_shows_effect(f, cmd=cmd):
                 return True
         return False
 
@@ -3191,7 +3314,16 @@ class Brain:
         user interrupted.
 
         Returns the result to end the run with, or None to go on."""
+        self._cancel_hold_watchdog()
         await self._let_go_before_exit("interrupted")
+        reasons = list(self._interrupted_reasons())
+        if "hold_timeout" in reasons and (self.gate.held - {"mouse"}):
+            frame = self.ring.newest()
+            if frame is not None:
+                now = self.clock.now()
+                timing = ActionTiming(0, 0, "release  [hold_timeout]", frame.t, now, now, now, now)
+                await self._release_held_keys(timing, frame)
+                self.gate.held.discard("mouse")
         released = self.executor.release_all()
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
@@ -3234,6 +3366,7 @@ class Brain:
             try:
                 return await self._run(task)
             except BaseException:
+                self._cancel_hold_watchdog()
                 for w in self._watchers:
                     w.cancel()
                 self._watchers = []
@@ -3534,6 +3667,7 @@ class Brain:
             w.cancel()
         await asyncio.gather(*self._watchers, return_exceptions=True)
         self._watchers = []
+        self._cancel_hold_watchdog()
         await self._let_go_before_exit(f"run ended: {result.status}")
         released = self.executor.release_all()
         if released:

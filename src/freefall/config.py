@@ -96,6 +96,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_fast_path",
         "confirmations",
         "drive_allowed",
+        "max_hold_s",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -235,6 +236,9 @@ class Config:
     # that started this brain. Off: their drive_consent is ignored. The app
     # that started the brain sets it per session (public #958).
     drive_allowed: bool = False
+    # Maximum continuous seconds a key or mouse button may stay held before the
+    # bounded-hold watchdog forces a fail-safe release (0.1..30.0 s).
+    max_hold_s: float = 10.0
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
@@ -614,6 +618,11 @@ def load_config(
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if not 0.1 <= cfg.max_hold_s <= 30.0:
+        raise ConfigError(
+            f"max_hold_s must be between 0.1 and 30.0, not {cfg.max_hold_s!r} "
+            "(check FREEFALL_MAX_HOLD_S or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

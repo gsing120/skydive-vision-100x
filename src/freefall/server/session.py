@@ -3,12 +3,13 @@
 import asyncio
 import json
 import math
+import secrets
 import struct
 import sys
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
@@ -30,6 +31,7 @@ from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
+from ..capture.verify import meaningful_change
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -260,6 +262,8 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
+# Maximum live single-use MCP observation bindings tracked per session.
+MAX_OBSERVATIONS = 32
 
 
 class Session:
@@ -346,6 +350,9 @@ class Session:
         # neither that gap nor a later command can reuse a pre-hold frame.
         self._frame_hold: tuple[str, float] | None = None
         self._frame_generation = 0
+        # Cryptographic single-use observation tokens issued by MCP `observe`
+        # and consumed atomically by `act` / `point` to prevent TOCTOU races.
+        self._observations: OrderedDict[str, dict] = OrderedDict()
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
@@ -1040,6 +1047,7 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                max_hold_s=cfg.max_hold_s,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -1173,9 +1181,67 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+        self.invalidate_observations()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
+
+    def invalidate_observations(self) -> int:
+        """Invalidate all pending MCP single-use observation bindings."""
+        count = len(self._observations)
+        self._observations.clear()
+        return count
+
+    def issue_observation(self, frame: Frame) -> str:
+        """Issue a cryptographic single-use observation token bound to `frame`,
+        capture hold generation, mode, and target app."""
+        obs_id = "obs_" + secrets.token_urlsafe(18)
+        self._observations[obs_id] = {
+            "frame_seq": frame.seq,
+            "frame_t": frame.t,
+            "frame": frame,
+            "hold_generation": self._frame_generation,
+            "mode": self.mode,
+            "target_app": self.target_app,
+            "baseline_frames": list(self.ring.latest(4)),
+        }
+        while len(self._observations) > MAX_OBSERVATIONS:
+            self._observations.popitem(last=False)
+        return obs_id
+
+    def consume_observation(self, observation_id: object) -> None:
+        """Atomically consume a single-use `observation_id` and fail closed if
+        unknown, replayed, invalidated, or visually superseded outside ambient motion."""
+        if not isinstance(observation_id, str) or not observation_id.startswith("obs_"):
+            raise ValueError("invalid or already-used observation_id: call freefall_observe again before acting")
+        binding = self._observations.pop(observation_id, None)
+        if binding is None:
+            raise ValueError("invalid or already-used observation_id: call freefall_observe again before acting")
+        if self.frames_held is not None or binding["hold_generation"] != self._frame_generation:
+            raise ValueError("stale observation_id: screen capture was held since observe; call freefall_observe again")
+        if binding["mode"] != self.mode or binding["target_app"] != self.target_app:
+            raise ValueError(
+                "stale observation_id: session mode or target changed since observe; call freefall_observe again"
+            )
+        if self.fresh_after is not None and binding["frame_t"] <= self.fresh_after:
+            raise ValueError("stale observation_id: session was stopped since observe; call freefall_observe again")
+        newest = self.ring.newest()
+        if newest is not None and newest.seq > binding["frame_seq"]:
+            observed = binding["frame"]
+            if (observed.width, observed.height, observed.meta.get("display")) != (
+                newest.width,
+                newest.height,
+                newest.meta.get("display"),
+            ):
+                raise ValueError(
+                    "stale observation_id: screen geometry changed since observe; call freefall_observe again"
+                )
+            chg = meaningful_change(observed, newest, baseline_frames=binding["baseline_frames"])
+            if chg.changed:
+                raise ValueError(
+                    f"stale observation_id: screen changed since observe (seq {binding['frame_seq']} -> "
+                    f"{newest.seq}); call freefall_observe again"
+                )
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
@@ -1680,6 +1746,7 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
+        self.invalidate_observations()
         try:
             cancelled = []
             tools = []
@@ -1717,6 +1784,7 @@ class Session:
             await self.publish_tasks()
 
     async def close(self):
+        self.invalidate_observations()
         # A client that is gone will never answer. Anything still waiting on it
         # (a command's acknowledgement, an element query, a confirmation) ends
         # now instead of sitting out its timeout: 30 s for a command, and the
@@ -1770,6 +1838,7 @@ class Session:
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,
+                    observation_id=self.issue_observation(f),
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
@@ -1787,11 +1856,14 @@ class Session:
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])
+                if args["mode"] != self.mode:
+                    self.invalidate_observations()
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
             case "stop":
+                invalidated = len(self._observations)
                 await self.stop()
-                return dict(stopped=True)
+                return dict(stopped=True, invalidated_observations=invalidated)
             case "run_task":
                 args.pop("user", None)
                 # The caller names where frames go only within what the user
@@ -1808,6 +1880,8 @@ class Session:
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
+                if "observation_id" in args and args["observation_id"] is not None:
+                    self.consume_observation(args["observation_id"])
 
                 async def act():
                     await self.fresh()

@@ -111,7 +111,9 @@ class FrameRing:
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+    async def wait_change_after(
+        self, t: float, timeout: float, client_t: float | None = None, *, min_seq: int = 0
+    ) -> Frame | None:
         """First frame marked changed that shows the screen after an action.
 
         `t` is session time (for a client, when its acknowledgement arrived).
@@ -125,7 +127,10 @@ class FrameRing:
         `client_t`, a frame whose meta has not arrived yet is not judged by its
         arrival time at once: it waits up to META_GRACE_S for `captured`, so a
         late frame captured before the input is not taken in that gap. A client
-        that sends no metadata at all only costs that wait."""
+        that sends no metadata at all only costs that wait.
+
+        `min_seq` skips frames up to and including that sequence number, letting
+        callers keep waiting past an ambient-only changed frame."""
         loop = asyncio.get_running_loop()
         seen: dict[int, float] = {}
         timers: dict[int, asyncio.TimerHandle] = {}
@@ -135,7 +140,7 @@ class FrameRing:
             self.notify()
 
         def shows(f: Frame) -> bool:
-            if not (f.changed and shows_after(f, t, client_t)):
+            if f.seq <= min_seq or not (f.changed and shows_after(f, t, client_t)):
                 return False
             if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
                 return True

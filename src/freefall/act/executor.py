@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -44,17 +45,73 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        max_hold_s: float | None = 10.0,
+        on_hold_timeout: Callable[[list[OSEvent]], None] | None = None,
+    ):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.max_hold_s = max_hold_s
+        self.on_hold_timeout = on_hold_timeout
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+        self._hold_timer: asyncio.TimerHandle | None = None
+        self._hold_started_t: float | None = None
+        self.hold_expired: bool = False
+
+    def _has_held(self) -> bool:
+        return bool(self.held.keys or self.held.button)
+
+    def _arm_hold_watchdog(self) -> None:
+        if not self._has_held():
+            self._cancel_hold_watchdog()
+            return
+        if self._hold_started_t is None:
+            self._hold_started_t = time.monotonic()
+        if self.max_hold_s is None or self.max_hold_s <= 0:
+            return
+        if self._hold_timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._hold_timer = loop.call_later(self.max_hold_s, self._on_hold_expired)
+
+    def _cancel_hold_watchdog(self) -> None:
+        if self._hold_timer is not None:
+            self._hold_timer.cancel()
+            self._hold_timer = None
+        self._hold_started_t = None
+
+    def _on_hold_expired(self) -> None:
+        self._hold_timer = None
+        if not self._has_held():
+            self._hold_started_t = None
+            return
+        self.hold_expired = True
+        released = self.release_all()
+        if self.on_hold_timeout is not None:
+            try:
+                self.on_hold_timeout(released)
+            except Exception:
+                pass
+
+    def _remaining_hold_s(self) -> float | None:
+        if not self._has_held() or self.max_hold_s is None or self.max_hold_s <= 0 or self._hold_started_t is None:
+            return None
+        return self.max_hold_s - (time.monotonic() - self._hold_started_t)
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -108,7 +165,18 @@ class Executor:
                 res.error = "stopped by kill switch"
                 break
             if ev.kind == "sleep":
-                await asyncio.sleep(ev.ms / 1000.0)
+                sleep_s = ev.ms / 1000.0
+                rem = self._remaining_hold_s()
+                if rem is not None and sleep_s > rem:
+                    if rem > 0:
+                        await asyncio.sleep(rem)
+                    self.hold_expired = True
+                    res.error = f"held input exceeded safety hold limit ({self.max_hold_s:g}s) and was released"
+                    break
+                await asyncio.sleep(sleep_s)
+                if self.hold_expired and not self._has_held():
+                    res.error = f"held input exceeded safety hold limit ({self.max_hold_s:g}s) and was released"
+                    break
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
@@ -138,6 +206,10 @@ class Executor:
             elif ev.kind == "mouse_up":
                 self.held.button = None
                 self.pressed_at = None
+            if self._has_held():
+                self._arm_hold_watchdog()
+            else:
+                self._cancel_hold_watchdog()
             if ev.x is not None and ev.y is not None:
                 self.pointer = (ev.x, ev.y)
             prev = ev
@@ -152,6 +224,7 @@ class Executor:
         fires where it is released. Posts even after the kill switch: it only
         lets go. A `release all` line from the planner is planned like any
         line and lets go where the pointer is."""
+        self._cancel_hold_watchdog()
         back = self.pressed_at if self.held.button else None
         self.pressed_at = None
         evs = release_all(self.held)
