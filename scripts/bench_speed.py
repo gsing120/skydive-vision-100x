@@ -293,13 +293,13 @@ def mix_noise(pcm: bytes, rng: random.Random) -> bytes:
     return array.array("h", (max(-32768, min(32767, x + y)) for x, y in zip(a, n, strict=True))).tobytes()
 
 
-def make_endpointer(spec: str):
+def make_endpointer(spec: str, *, transient_filter: bool = True):
     """A callable fed each sent chunk; True once the utterance has ended."""
     if spec.startswith("release:"):
         return None
     from freefall.audio.vad import EnergyVAD
 
-    vad = EnergyVAD(rate=RATE)
+    vad = EnergyVAD(rate=RATE, transient_filter=transient_filter)
     return lambda chunk: any(e.kind == "end" for e in vad.feed(chunk))
 
 
@@ -346,7 +346,7 @@ def replay(args) -> dict:
             tail_n = RATE * 3
             tail = fan(tail_n, rng) if name == "scroll+fan" else noise(tail_n, rng)
             pcm += tail
-            vad = EnergyVAD(rate=RATE)
+            vad = EnergyVAD(rate=RATE, transient_filter=not getattr(args, "no_transient_filter", False))
             end_s = None
             for i in range(0, len(pcm), step):
                 if any(e.kind == "end" for e in vad.feed(pcm[i : i + step])):
@@ -474,7 +474,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             """Stream the request in real time, then end it like the client would."""
             await asyncio.sleep(0.3)
             step = int(RATE * CHUNK_S) * 2
-            endpoint = make_endpointer(args.endpoint)
+            endpoint = make_endpointer(args.endpoint, transient_filter=not getattr(args, "no_transient_filter", False))
             release_s = speech_end_s + float(args.endpoint.split(":", 1)[1]) / 1000 if endpoint is None else None
             start = time.monotonic()
             marks["speech_end"] = start + speech_end_s
@@ -623,7 +623,13 @@ async def _run_all(args) -> dict:
     rng = random.Random(args.seed)
     stt_holder: dict = {}
     session_mod.make_stt = lambda spec, cfg: stt_holder["stt"]  # the stand-in, for this process only
-    overrides = {"provider": "fake:scripted", "decider": "fake", "runs_dir": str(runs_dir), "stt": "fake:"}
+    overrides = {
+        "provider": "fake:scripted",
+        "decider": "fake",
+        "runs_dir": str(runs_dir),
+        "stt": "fake:",
+        "stt_early": getattr(args, "stt_early", "auto"),
+    }
     codex_settings = None
     if args.planner == "codex-stub":
         exe, codex_settings = make_codex_stub(scratch / "codex-stub")
@@ -783,6 +789,17 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--port", type=int, default=8793)
     ap.add_argument("--endpoint", default="vad", help="vad (energy endpoint) or release:MS (push to talk)")
+    ap.add_argument(
+        "--stt-early",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="early transcription during hangover pause (auto=local only, on=force, off=disable)",
+    )
+    ap.add_argument(
+        "--no-transient-filter",
+        action="store_true",
+        help="disable EnergyVAD periodicity transient filter (compare against upstream baseline)",
+    )
     ap.add_argument("--stt-ms", type=float, default=300, help="simulated speech-to-text time for one request")
     ap.add_argument("--ttft-ms", type=float, default=1200, help="simulated model time to first token")
     ap.add_argument("--decide-ms", type=float, default=400, help="simulated decision latency")

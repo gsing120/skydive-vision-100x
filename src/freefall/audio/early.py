@@ -71,6 +71,7 @@ class EarlyStats:
     used: int = 0  # ... whose transcript became the answer
     discarded: int = 0  # ... dropped because the speaker went on
     wait_ms: float = 0.0  # last use: how long the end of the recording still waited for the early transcript
+    early_stops: int = 0  # speculative stop preemptions fired during a pause
 
 
 @dataclass
@@ -80,22 +81,32 @@ class EarlyTranscriber:
     feed(chunk, audio) after appending `chunk` to `audio` (the whole recording
     so far); take() when the recording ends: the transcript, or None when the
     caller should transcribe the whole recording itself.
+
+    Two-speed speculative mode: when `on_early_text` is provided and
+    `0 < fast_pause_ms < pause_ms`, transcription begins at `fast_pause_ms` and
+    `on_early_text(text)` fires once the run finishes while the pause remains
+    quiet. `take()` reuses that exact transcript with zero duplicate STT calls
+    if nothing more was said.
     """
 
     stt: STT
     rate: int
     pause_ms: int = 250
+    fast_pause_ms: int = 0
     margin_db: float = 12.0  # above the noise floor counts as voice
     min_db: float = -45.0  # absolute floor for voice
     after_margin_db: float = 6.0  # quiet is at most this far above the floor ...
     after_min_db: float = SILENCE_DBFS + 3.0  # ... or at most this loud
     noise_db: float = -60.0
+    on_early_text: Callable[[str], None] | None = None
     stats: EarlyStats = field(default_factory=EarlyStats)
     _heard: bool = False
     _silent: int = 0  # samples of quiet since the last voiced window
     _snap_noise_db: float | None = None  # room level at the last snapshot
     _valid: bool = False  # only quiet audio arrived after the snapshot
     _task: asyncio.Task | None = None
+    _notified_task: asyncio.Task | None = field(default=None, init=False)
+    _closed: bool = field(default=False, init=False)
     _rest: bytes = b""  # an incomplete window carried to the next chunk
 
     @property
@@ -119,9 +130,50 @@ class EarlyTranscriber:
                 self.noise_db = min(self.noise_db, self._snap_noise_db)
         return "sound" if sound else "quiet"
 
+    @property
+    def _trigger_ms(self) -> int:
+        if self.on_early_text is not None and 0 < self.fast_pause_ms < self.pause_ms:
+            return self.fast_pause_ms
+        return self.pause_ms
+
+    def _rest_is_quiet(self) -> bool:
+        if not self._rest:
+            return True
+        saved_noise = self.noise_db
+        try:
+            return self._level(self._rest) == "quiet"
+        finally:
+            self.noise_db = saved_noise
+
+    def _notify_done(self, task: asyncio.Task) -> None:
+        if (
+            self._closed
+            or self._task is not task
+            or not self._valid
+            or self._notified_task is task
+            or task.cancelled()
+            or self.on_early_text is None
+        ):
+            return
+        try:
+            if task.exception() is not None:
+                return
+            text = task.result()
+        except Exception:
+            return
+        if not (text or "").strip() or not self._rest_is_quiet():
+            return
+        self._notified_task = task
+        try:
+            self.on_early_text(text)
+        except Exception:
+            pass
+
     def feed(self, chunk: bytes, audio: bytes | bytearray | Callable[[], bytes]) -> None:
         """`audio` is the recording so far, or a function returning it: it is
         copied only when an early run starts."""
+        if self._closed:
+            return
         data = self._rest + chunk
         step = self._window_bytes
         whole = len(data) - len(data) % step
@@ -141,7 +193,7 @@ class EarlyTranscriber:
                 self.stats.discarded += 1
         if (
             self._heard
-            and self._silent * 1000 >= self.pause_ms * self.rate
+            and self._silent * 1000 >= self._trigger_ms * self.rate
             and not self._valid
             and (self._task is None or self._task.done())
         ):
@@ -154,8 +206,12 @@ class EarlyTranscriber:
             return  # no event loop: the caller transcribes at the end as before
         self._snap_noise_db = self.noise_db
         self._valid = True
+        self._notified_task = None
         self.stats.started += 1
-        self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+        task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+        self._task = task
+        if self.on_early_text is not None:
+            task.add_done_callback(self._notify_done)
         # The incomplete window carried so far is part of the snapshot: from
         # here on, only audio that arrives after it is judged against the run.
         self._rest = b""
@@ -165,8 +221,9 @@ class EarlyTranscriber:
 
         None also when the early run failed: the caller then transcribes the
         whole recording, which reports any error the usual way."""
+        self._closed = True
         task, valid = self._task, self._valid
-        self._task, self._valid, self._snap_noise_db = None, False, None
+        self._task, self._valid, self._snap_noise_db, self._notified_task = None, False, None, None
         if task is None:
             return None
         if not valid:
@@ -198,6 +255,7 @@ class EarlyTranscriber:
 
     def cancel(self) -> None:
         """Drop any early run (the recording was discarded)."""
+        self._closed = True
         task = self._task
         if task is not None:
             if task.done():
@@ -205,4 +263,4 @@ class EarlyTranscriber:
                     task.exception()  # retrieved: no "never retrieved" warning for a failed run
             else:
                 task.cancel()
-        self._task, self._valid, self._snap_noise_db = None, False, None
+        self._task, self._valid, self._snap_noise_db, self._notified_task = None, False, None, None

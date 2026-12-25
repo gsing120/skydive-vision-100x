@@ -321,8 +321,11 @@ class Session:
         self.transcription = None
         # Transcribes push to talk in the pause before the keys are released
         # (audio/early.py); one per recording, handed to listen() at the end.
-        # It only transcribes: nothing is planned or run before the release.
+        # Non-stop commands are never planned or run before release; a whole
+        # stop word heard while a turn is busy preempts the active turn early.
         self.early = None
+        self._preempt_task: asyncio.Task | None = None
+        self._preempted_early = False
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -620,16 +623,41 @@ class Session:
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
+        self._preempted_early = False
         if self.early is not None:
             self.early.cancel()
             self.early = None
+
+    def _on_early_text(self, raw_text: str) -> None:
+        if self._preempted_early or self.stopping or not self.turn_busy() or self.early is None:
+            return
+        cleaned = clean_transcript(raw_text)
+        if not cleaned or not is_stop(cleaned):
+            return
+        if self._preempt_task is not None and not self._preempt_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._preempted_early = True
+        self.early.stats.early_stops += 1
+        self._preempt_task = loop.create_task(self.preempt_stop())
 
     def feed_early(self, payload):
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
                     return
-                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                pause_ms = getattr(self.cfg, "stt_early_pause_ms", 250)
+                fast_ms = min(pause_ms, 180) if self.turn_busy() else 0
+                self.early = EarlyTranscriber(
+                    make_stt(self.cfg.stt, self.cfg),
+                    24000,
+                    pause_ms=pause_ms,
+                    fast_pause_ms=fast_ms,
+                    on_early_text=self._on_early_text,
+                )
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
@@ -670,8 +698,13 @@ class Session:
                 # Started in the pause before release; None when they spoke
                 # again after it, or it failed: then transcribe it all.
                 text = await early.take()
-                if text is not None and self.telemetry:
-                    self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+                if self.telemetry:
+                    if early.stats.early_stops:
+                        self.telemetry.event("stt_early_stop", count=early.stats.early_stops)
+                    if text is not None:
+                        self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if self._preempt_task is not None and not self._preempt_task.done():
+                await asyncio.gather(self._preempt_task, return_exceptions=True)
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
@@ -1744,27 +1777,29 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def _cancel_active_turn(self, *, drop_audio: bool, notify: bool) -> None:
         self.stopping = True
         self.invalidate_observations()
         try:
             cancelled = []
             tools = []
-            self.drop_audio()
-            self.audio_overflow = False
+            if drop_audio:
+                self.drop_audio()
+                self.audio_overflow = False
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            jobs = (self.transcription, self.job) if drop_audio else (self.job,)
+            for job in jobs:
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
             # Cancel all before waiting so the planner cannot send another
             # command while the speech recognizer closes, and a Live batch
             # has let go of the turn before the next request is accepted.
-            waits = [asyncio.gather(*cancelled, return_exceptions=True)]
+            waits: list = [asyncio.gather(*cancelled, return_exceptions=True)]
             if tools:
                 # A cancelled Live tool lets go of the turn first, then sends
                 # its "stopped by the user" reply. A stalled provider socket can
@@ -1783,8 +1818,31 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    async def preempt_stop(self) -> None:
+        """Fail-closed early stop preemption from an in-pause local stop word.
+
+        Cancels the active turn and invalidates MCP observations without
+        clearing `self.audio`/`self.early`, so a speaker who continues
+        ("stop ... the timer") still keeps their full request on release.
+        """
+        if self.stopping or not self.turn_busy():
+            return
+        await self._cancel_active_turn(drop_audio=False, notify=True)
+
+    async def stop(self, notify=True):
+        preempt = self._preempt_task
+        if preempt is not None and not preempt.done() and preempt is not asyncio.current_task():
+            await asyncio.gather(preempt, return_exceptions=True)
+        self._preempt_task = None
+        self._preempted_early = False
+        await self._cancel_active_turn(drop_audio=True, notify=notify)
+
     async def close(self):
         self.invalidate_observations()
+        if self._preempt_task is not None and not self._preempt_task.done():
+            self._preempt_task.cancel()
+            await asyncio.gather(self._preempt_task, return_exceptions=True)
+        self._preempt_task = None
         # A client that is gone will never answer. Anything still waiting on it
         # (a command's acknowledgement, an element query, a confirmation) ends
         # now instead of sitting out its timeout: 30 s for a command, and the

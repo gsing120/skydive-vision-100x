@@ -18,9 +18,9 @@ from typing import AsyncIterator, Awaitable, Callable
 
 from ..decide import base as dq
 from ..decide.base import Decider
-from .early import EarlyTranscriber
+from .early import EarlyStats, EarlyTranscriber
 from .stt import STT
-from .utterance import clean_transcript
+from .utterance import clean_transcript, is_stop
 from .vad import EnergyVAD
 
 INTENT_COMPLETE = dq.Question(
@@ -36,7 +36,7 @@ INTENT_COMPLETE = dq.Question(
 
 @dataclass
 class VoiceEvent:
-    kind: str  # partial | intent | final | ignored | stt_error
+    kind: str  # partial | intent | final | stop | ignored | stt_error
     text: str
     t: float  # seconds since pipeline start
     probability: float | None = None
@@ -81,12 +81,17 @@ class VoicePipeline:
     min_words_for_intent: int = 4
     # Transcribe the final in the VAD's hangover pause (audio/early.py).
     early: bool = False
+    early_pause_ms: int = 250
+    speculative_stop_ms: int = 180
+    vad_factory: Callable[[int], EnergyVAD] | None = None
     events: list[VoiceEvent] = field(default_factory=list)
     # Reasons of the final transcriptions that failed (stt_failure_reason).
     stt_failures: list[str] = field(default_factory=list)
+    early_stats: EarlyStats = field(default_factory=EarlyStats, init=False)
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    on_stop: Callable[[str], Awaitable[None] | None] | None = None
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -119,10 +124,25 @@ class VoicePipeline:
         last_partial = 0.0
         self.had_final_decision_failure = False
         self._fired = False
+        self._stop_fired = False
         pending: asyncio.Task | None = None
+        stop_task: asyncio.Task | None = None
         pending_fired = False
         accept_partials = False
         early: EarlyTranscriber | None = None
+        loop = asyncio.get_running_loop()
+
+        def on_early_text(raw_text: str) -> None:
+            nonlocal stop_task
+            if not accept_partials or self._stop_fired or self.on_stop is None:
+                return
+            cleaned = clean_transcript(raw_text)
+            if not cleaned or not is_stop(cleaned):
+                return
+            self._stop_fired = True
+            self.early_stats.early_stops += 1
+            self.events.append(VoiceEvent("stop", cleaned, time.monotonic() - start, 1.0, 0.0, 0.0))
+            stop_task = loop.create_task(self._emit(self.on_stop, cleaned))
 
         async def partial(pcm: bytes, rate: int) -> None:
             nonlocal pending_fired
@@ -131,7 +151,7 @@ class VoicePipeline:
                 text = clean_transcript(await self.stt.transcribe(pcm, rate))
             except Exception:
                 return
-            if not accept_partials:
+            if not accept_partials or self._stop_fired:
                 return
             stt_ms = (time.perf_counter() - t0) * 1000
             ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
@@ -139,14 +159,20 @@ class VoicePipeline:
             if self._fired or len(text.split()) < self.min_words_for_intent:
                 return
             p, dms = await self._addressed(text, partial=True)
-            if accept_partials and p is not None and p >= self.act_threshold and not self._fired:
+            if (
+                accept_partials
+                and not self._stop_fired
+                and p is not None
+                and p >= self.act_threshold
+                and not self._fired
+            ):
                 self._fired = True
                 pending_fired = True
                 self.events.append(VoiceEvent("intent", text, time.monotonic() - start, p, stt_ms, dms))
                 await self._emit(self.on_intent, text)
 
         async def finish_utterance(pcm: bytes, rate: int) -> None:
-            nonlocal pending, accept_partials, early
+            nonlocal pending, stop_task, accept_partials, early
             # A recognizer or decider may still return a result when cancelled.
             accept_partials = False
             # Stop unpublished partials. An intent callback that already
@@ -158,14 +184,18 @@ class VoicePipeline:
                     pending.cancel()
                     await asyncio.gather(pending, return_exceptions=True)
                 pending = None
+            if stop_task is not None:
+                await asyncio.gather(stop_task, return_exceptions=True)
+                stop_task = None
             current, early = early, None
             await self._final(pcm, rate, start, current)
             self._fired = False
+            self._stop_fired = False
 
         try:
             async for pcm, rate in chunks:
                 if vad is None:
-                    vad = EnergyVAD(rate=rate)
+                    vad = self.vad_factory(rate) if self.vad_factory is not None else EnergyVAD(rate=rate)
                 # Copy the utterance so far only when we can submit it.
                 partial_due = (
                     accept_partials
@@ -178,11 +208,20 @@ class VoicePipeline:
                         if self.early:
                             # Starts from the floor the VAD has learned, so a
                             # fan heard before the request is not taken for voice.
-                            early = EarlyTranscriber(self.stt, rate, noise_db=vad.noise_db)
+                            fast_ms = self.speculative_stop_ms if self.on_stop is not None else 0
+                            early = EarlyTranscriber(
+                                self.stt,
+                                rate,
+                                pause_ms=self.early_pause_ms,
+                                fast_pause_ms=fast_ms,
+                                noise_db=vad.noise_db,
+                                on_early_text=on_early_text if self.on_stop is not None else None,
+                            )
                         fed = True  # this chunk is the VAD's pre-roll, not the pause
                         accept_partials = True
                         last_partial = time.monotonic()
                         self._fired = False
+                        self._stop_fired = False
                     elif ev.kind == "speech":
                         if early is not None and not fed:
                             early.feed(pcm, ev.pcm)
@@ -205,12 +244,18 @@ class VoicePipeline:
                     await finish_utterance(ev.pcm, rate)
             if pending is not None:
                 await pending
+            if stop_task is not None:
+                await asyncio.gather(stop_task, return_exceptions=True)
             return self.events
         finally:
             accept_partials = False
             if pending is not None:
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
+            if stop_task is not None:
+                if not stop_task.done():
+                    stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
             if early is not None:
                 early.cancel()
 
@@ -218,6 +263,12 @@ class VoicePipeline:
         t0 = time.perf_counter()
         try:
             text = await early.take() if early is not None else None
+            if early is not None:
+                self.early_stats.started += early.stats.started
+                self.early_stats.used += early.stats.used
+                self.early_stats.discarded += early.stats.discarded
+                if early.stats.wait_ms:
+                    self.early_stats.wait_ms = early.stats.wait_ms
             if text is None:
                 text = await self.stt.transcribe(pcm, rate)
             text = clean_transcript(text)
@@ -229,8 +280,20 @@ class VoicePipeline:
         stt_ms = (time.perf_counter() - t0) * 1000
         if not text:
             return
-        fired = self._fired
-        p, dms = (1.0, 0.0) if fired else await self._addressed(text)
+        # Whole-utterance stop commands always bypass the decider so a slow or
+        # unavailable decider can never delay or silently drop "stop".
+        p: float | None
+        if is_stop(text):
+            if self.on_stop is not None:
+                if not self._stop_fired:
+                    self._stop_fired = True
+                    self.events.append(VoiceEvent("stop", text, time.monotonic() - start, 1.0, stt_ms, 0.0))
+                    await self._emit(self.on_stop, text)
+                return
+            p, dms = 1.0, 0.0
+        else:
+            fired = self._fired
+            p, dms = (1.0, 0.0) if fired else await self._addressed(text)
         # p is None only when a configured decider failed or gave no answer:
         # fail closed, so speech nobody judged as addressed never starts a task.
         if p is None:

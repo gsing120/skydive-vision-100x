@@ -106,6 +106,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "provider",
         "stt",
         "stt_early",
+        "stt_early_pause_ms",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -266,6 +267,10 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Quiet pause (ms) before early transcription starts (100..1000).
+    stt_early_pause_ms: int = 250
+    # Filter broadband aperiodic transients (coughs, clicks, taps) in EnergyVAD.
+    vad_transient_filter: bool = True
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
@@ -629,6 +634,16 @@ def load_config(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    if type(cfg.stt_early_pause_ms) is not int or not 100 <= cfg.stt_early_pause_ms <= 1000:
+        raise ConfigError(
+            f"stt_early_pause_ms must be an integer between 100 and 1000, not {cfg.stt_early_pause_ms!r} "
+            "(check FREEFALL_STT_EARLY_PAUSE_MS or the config file)"
+        )
+    if not isinstance(cfg.vad_transient_filter, bool):
+        raise ConfigError(
+            f"vad_transient_filter must be a boolean, not {cfg.vad_transient_filter!r} "
+            "(check FREEFALL_VAD_TRANSIENT_FILTER or the config file)"
+        )
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local
